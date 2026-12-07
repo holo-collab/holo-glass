@@ -198,26 +198,38 @@ fn slider_frame(s: &SampleSetup) -> (Rect, f32) {
     (t, t.h * 0.5)
 }
 
-/// The sample card of rows. The label starts on the inset in landscape (the screen is short).
-pub fn rows_parts(s: &SampleSetup) -> crate::lists::CardLayout {
+/// The sample card's rows.
+pub fn rows_spec() -> [crate::lists::Row<'static>; 5] {
     use crate::icons::{Icon, LineIcon};
-    use crate::lists::{Card, End, Lead, Row, card_layout};
-    let d = s.screen.d;
-    let (_, mut top, _) = column(s);
-    if s.screen.w > s.screen.h {
-        top = s.screen.top_ins - crate::glass_parts::LABEL_TOP_DP * d;
-    }
+    use crate::lists::{End, Lead, Row};
     let t = values::ROWS_TITLES;
     let ds = values::ROWS_DESCS;
-    let rows = [
+    [
         Row { title: t[0], desc: ds[0], lead: Lead::Icon(Icon::Line(LineIcon::Palette)), end: End::None },
         Row { title: t[1], desc: ds[1], lead: Lead::None, end: End::Value(values::ROWS_VALUE) },
         Row { title: t[2], desc: ds[2], lead: Lead::None, end: End::Switch(true) },
         Row { title: t[3], desc: ds[3], lead: Lead::None, end: End::Switch(false) },
         Row { title: t[4], desc: ds[4], lead: Lead::None, end: End::Tick(true) },
-    ];
+    ]
+}
+
+/// The sample card of rows, with the description lines the constants say. The label starts on the
+/// inset in landscape (the screen is short).
+pub fn rows_parts(s: &SampleSetup) -> crate::lists::CardLayout {
+    rows_parts_with(s, &values::ROWS_DESC_LINES, &[])
+}
+
+/// The sample card laid out from description lines and button words the drawing measured.
+pub fn rows_parts_with(s: &SampleSetup, desc_lines: &[usize], end_ws: &[f32]) -> crate::lists::CardLayout {
+    use crate::lists::{card_layout, Card};
+    let d = s.screen.d;
+    let (_, mut top, _) = column(s);
+    if s.screen.w > s.screen.h {
+        top = s.screen.top_ins - crate::glass_parts::LABEL_TOP_DP * d;
+    }
+    let rows = rows_spec();
     let card = Card { label: Some(values::ROWS_LABEL), rows: &rows, note: Some(values::ROWS_NOTE) };
-    card_layout(&card, 0.0, top, s.screen.w, &values::ROWS_DESC_LINES, &[], d)
+    card_layout(&card, 0.0, top, s.screen.w, desc_lines, end_ws, d)
 }
 
 fn rows_frame(s: &SampleSetup) -> (Rect, f32) {
@@ -402,17 +414,23 @@ pub struct Drawn {
 /// frame as a plain glass panel.) A press or a held finger is the caller's: it sets
 /// `ui.motion.set_touch` and `ui.r.press` before calling. Words are not yet replaced by
 /// `values::LONG` for the controls (their boxes size from their words).
-pub fn draw(ui: &mut crate::ui::Ui, kind: Kind, _scroll_frac: f32, _words: Words) -> Drawn {
+pub fn draw(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32, _words: Words) -> Drawn {
     let theme = ui.theme;
     ui.motion.set_theme(&theme);
     page::sample_page(ui.batch, ui.screen.w, ui.screen.h, ui.screen.d);
-    draw_piece(ui, kind)
+    draw_piece_at(ui, kind, scroll_frac)
 }
 
 /// The piece alone, with no page under it (the caller drew one).
 pub fn draw_piece(ui: &mut crate::ui::Ui, kind: Kind) -> Drawn {
+    draw_piece_at(ui, kind, 0.0)
+}
+
+/// The piece alone, with the list scrolled by `scroll_frac` of its way.
+pub fn draw_piece_at(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32) -> Drawn {
     let s = SampleSetup { theme: ui.theme, screen: ui.screen };
     let (frame, radius) = frame(kind, &s);
+    let mut info: (Option<Rect>, Option<f32>, Option<f32>, Option<Rect>) = (None, None, None, None);
     match kind {
         Kind::Button => draw_buttons(ui, &s),
         Kind::Switch => draw_switches(ui, &s),
@@ -425,12 +443,37 @@ pub fn draw_piece(ui: &mut crate::ui::Ui, kind: Kind) -> Drawn {
             let slider = crate::controls::Slider { frac: values::SLIDER_FRAC, from_right: false, held: false };
             crate::controls::draw_slider(ui, slider_parts(&s), &slider);
         }
+        Kind::Rows => {
+            let rows = rows_spec();
+            let card = crate::lists::Card { label: Some(values::ROWS_LABEL), rows: &rows, note: Some(values::ROWS_NOTE) };
+            let (theme, d) = (ui.theme, ui.d());
+            let lines = crate::lists::measure_desc_lines(ui.r, &card, s.screen.w, &theme, d);
+            let ends = crate::lists::end_button_widths(ui.r, &card, &theme, d);
+            let l = rows_parts_with(&s, &lines, &ends);
+            info.2 = l.rows.first().map(|(_, g)| g.text_x);
+            crate::lists::draw_card(ui, &card, &l);
+        }
+        Kind::List => {
+            let words = ListWords::new();
+            let line = |i: usize| words.line(i);
+            let mut list = crate::lists::List { title: values::LIST_TITLE, count: values::LIST_COUNT, rows: values::LIST_ROWS, line: &line, scroll: 0.0 };
+            let l = crate::lists::list_layout(&list, crate::lists::ListPlace::Sheet, &s.screen);
+            list.scroll = scroll_frac.clamp(0.0, 1.0) * l.max_scroll;
+            crate::lists::draw_list(ui, &list, &l, crate::lists::ListPlace::Sheet, 1.0);
+            let f = l.frame;
+            info.0 = Some(f.list);
+            let g0 = crate::glass_parts::list_row_grid(Rect::new(f.list.x, 0.0, f.list.w, l.row_h), false, false, s.screen.d);
+            info.2 = Some(g0.text_x);
+            info.1 = values::LIST_HEADINGS.first().map(|_| g0.text_x);
+            let cur = Rect::new(f.list.x, f.list.y + values::LIST_CURRENT as f32 * l.row_h - list.scroll, f.list.w, l.row_h);
+            info.3 = Some(crate::glass_parts::list_row_grid(cur, true, false, s.screen.d).hl);
+        }
         _ => {
             let (pal, d) = (ui.pal(), ui.d());
             crate::glass::glass_surface(ui.batch, pal, d, frame, radius, ui.theme.control_fill(), pal.bg, true);
         }
     }
-    Drawn { kind, frame, radius, list: None, heading_x: None, rows_x: None, highlight_row: None }
+    Drawn { kind, frame, radius, list: info.0, heading_x: info.1, rows_x: info.2, highlight_row: info.3 }
 }
 
 fn draw_buttons(ui: &mut crate::ui::Ui, s: &SampleSetup) {

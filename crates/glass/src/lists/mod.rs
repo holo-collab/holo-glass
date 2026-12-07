@@ -7,6 +7,9 @@ use crate::screen::Screen;
 use crate::ui_parts;
 use holo_glass_draw::Rect;
 
+mod draw;
+pub use draw::*;
+
 /// What sits at a row's left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lead {
@@ -83,6 +86,15 @@ fn row_end(end: &End, measured: Option<f32>, d: f32) -> RowEnd {
         End::Switch(_) => RowEnd::Switch,
         End::Button(label) => RowEnd::Button(end_button_w(label, measured, d)),
     }
+}
+
+/// Where the parts of row `i` of a card `cw` wide go (the height does not change them).
+pub(crate) fn row_grid_of(row: &Row, i: usize, end_ws: &[f32], cw: f32, d: f32) -> RowGrid {
+    let lead = match row.lead {
+        Lead::None => RowLead::None,
+        Lead::Icon(_) => RowLead::Icon,
+    };
+    gp::row_grid(Rect::new(0.0, 0.0, cw, gp::row_min_dp(0) * d), lead, row_end(&row.end, end_ws.get(i).copied(), d), d)
 }
 
 /// A card in the column starting at `x` (the page's left edge) and `w` wide, its label or first
@@ -244,3 +256,5 @@ impl ListLayout {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "wgpu", feature = "samples"))]
+mod draw_tests;

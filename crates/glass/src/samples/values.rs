@@ -30,7 +30,7 @@ pub const SLIDER_FRAC: f32 = 0.4;
 
 pub const ROWS_LABEL: &str = "General";
 pub const ROWS_TITLES: [&str; 5] = ["Appearance", "Size", "Show hints", "Offline copies", "Compact view"];
-pub const ROWS_DESCS: [&str; 5] = ["", "", "", "Keeps what you opened last on this device so it opens without a connection.", ""];
+pub const ROWS_DESCS: [&str; 5] = ["", "", "", "Keeps your last items here so they open without a connection.", ""];
 pub const ROWS_DESC_LINES: [usize; 5] = [0, 0, 0, 2, 0];
 pub const ROWS_VALUE: &str = "Medium";
 pub const ROWS_NOTE: &str = "Changes take effect at once.";
