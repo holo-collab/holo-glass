@@ -551,7 +551,9 @@ fn controls_draw_in_every_variant() {
                 _ => assert!(instances.iter().any(|i| i.params[3] != KIND_GLASS && i.rect[3] < 6.0 * s.screen.d && i.rect[2] > 100.0 && i.rect[1] > drawn.frame.y - 1.0 && i.rect[1] < drawn.frame.y + drawn.frame.h), "{name}: the track"),
             }
             let w = s.screen.w as u32;
-            assert_ne!(px(&img, w, drawn.frame.x as u32 + 4, drawn.frame.y as u32 + 4), [0, 0, 0], "{name}: drawn");
+            let (fx, fy) = (drawn.frame.x as u32, drawn.frame.y as u32);
+            let corner = px(&img, w, 2, 2);
+            assert!((fy..fy + drawn.frame.h as u32).step_by(3).any(|y| (fx..fx + drawn.frame.w as u32).step_by(3).any(|x| px(&img, w, x, y) != corner)), "{name}: something is drawn in the frame");
             save_png(&format!("{}-{}", kind.name(), VARIANTS[variant].0), s.screen.w as u32, s.screen.h as u32, &img);
         }
     }
@@ -603,7 +605,7 @@ mod pictures {
 
     /// Draws the sample page and then `piece` (after `held`: a finger down at that point for a
     /// while) and returns the picture and the piece's frame.
-    fn take(gl: &Gl, r: &mut Renderer, s: &SampleSetup, held: Option<(f32, f32)>, piece: &dyn Fn(&mut Ui)) -> Vec<u8> {
+    fn take(gl: &Gl, r: &mut Renderer, s: &SampleSetup, kind: Kind, held: Option<(f32, f32)>, piece: &dyn Fn(&mut Ui)) -> Vec<u8> {
         let mut m = motion_for(&s.theme);
         let modern = s.theme.palette().round && !s.theme.palette().square;
         let blank = Drawn0;
@@ -613,7 +615,7 @@ mod pictures {
                     Some(at) if modern => ui.motion.glass_press(at, true, ui.screen.d),
                     _ => GlassPress { scale: 1.0, ..GlassPress::default() },
                 };
-                samples::page::sample_page(ui.batch, s.screen.w, s.screen.h, s.screen.d);
+                samples::draw_backdrop(ui, kind);
                 piece(ui);
                 blank.drawn()
             })
@@ -625,7 +627,7 @@ mod pictures {
             if modern {
                 m.press(true, true);
             }
-            for _ in 0..40 {
+            for _ in 0..16 {
                 m.advance(1000.0 / 60.0);
                 img = go(&mut m, r, Some(at));
             }
@@ -646,10 +648,6 @@ mod pictures {
 
     #[test]
     fn control_pictures_in_every_look_and_state() {
-        // Slow (many frames of a full screen): only when the pictures are wanted.
-        if std::env::var("HG_SHOTS").is_err() {
-            return;
-        }
         let (gl, mut r) = require_gpu();
         for (look, variant) in pictures::LOOKS {
             let s = samples::setup(variant, Size::Phone);
@@ -662,10 +660,10 @@ mod pictures {
             // Button.
             let parts = samples::button_parts(&s);
             let frame = samples::frame(Kind::Button, &s).0;
-            let img = take(&gl, &mut r, &s, None, &sample(Kind::Button));
+            let img = take(&gl, &mut r, &s, Kind::Button, None, &sample(Kind::Button));
             save_crop(&format!("button-{look}-resting"), &img, &s, frame);
             // Measured parts for the finger: the primary button is the first part.
-            let img = take(&gl, &mut r, &s, Some(centre(parts[0])), &sample(Kind::Button));
+            let img = take(&gl, &mut r, &s, Kind::Button, Some(centre(parts[0])), &sample(Kind::Button));
             save_crop(&format!("button-{look}-pressed"), &img, &s, frame);
             let danger = |ui: &mut Ui| {
                 let theme = ui.theme;
@@ -675,21 +673,21 @@ mod pictures {
                 let cap = capsule(frame.x + 150.0 * d, frame.y + 88.0 * d, 2, d);
                 draw_capsule_icons(ui, &cap, &[Glyph::Close, Glyph::Icon(Icon::Line(LineIcon::Gear))], ui.theme.control_fill());
             };
-            let img = take(&gl, &mut r, &s, None, &danger);
+            let img = take(&gl, &mut r, &s, Kind::Button, None, &danger);
             save_crop(&format!("button-{look}-danger-main"), &img, &s, Rect::new(frame.x, frame.y, 300.0 * d, 120.0 * d));
             // Switch and ticks.
             let sw = samples::switch_parts(&s);
             let frame = samples::frame(Kind::Switch, &s).0;
-            let img = take(&gl, &mut r, &s, None, &sample(Kind::Switch));
+            let img = take(&gl, &mut r, &s, Kind::Switch, None, &sample(Kind::Switch));
             save_crop(&format!("switch-{look}-resting"), &img, &s, frame);
-            let img = take(&gl, &mut r, &s, Some(centre(sw[1])), &sample(Kind::Switch));
+            let img = take(&gl, &mut r, &s, Kind::Switch, Some(centre(sw[1])), &sample(Kind::Switch));
             save_crop(&format!("switch-{look}-held"), &img, &s, frame);
             // Chips.
             let row = samples::chips_parts(&s);
             let frame = samples::frame(Kind::Chips, &s).0;
-            let img = take(&gl, &mut r, &s, None, &sample(Kind::Chips));
+            let img = take(&gl, &mut r, &s, Kind::Chips, None, &sample(Kind::Chips));
             save_crop(&format!("chips-{look}-resting"), &img, &s, frame);
-            let img = take(&gl, &mut r, &s, Some(centre(row.rects[1])), &sample(Kind::Chips));
+            let img = take(&gl, &mut r, &s, Kind::Chips, Some(centre(row.rects[1])), &sample(Kind::Chips));
             save_crop(&format!("chips-{look}-pressed"), &img, &s, frame);
             let third = |ui: &mut Ui| {
                 let theme = ui.theme;
@@ -697,33 +695,71 @@ mod pictures {
                 let row = samples::chips_parts_with(&s, &mut |t, role| label_w(ui, t, role));
                 draw_chips(ui, &row, &samples::values::CHIPS, 2);
             };
-            let img = take(&gl, &mut r, &s, None, &third);
+            let img = take(&gl, &mut r, &s, Kind::Chips, None, &third);
             save_crop(&format!("chips-{look}-selected-third"), &img, &s, frame);
             // Segmented.
             let frame = samples::frame(Kind::Segmented, &s).0;
-            let img = take(&gl, &mut r, &s, None, &sample(Kind::Segmented));
+            let img = take(&gl, &mut r, &s, Kind::Segmented, None, &sample(Kind::Segmented));
             save_crop(&format!("segmented-{look}-resting"), &img, &s, frame);
-            let img = take(&gl, &mut r, &s, Some(centre(frame)), &sample(Kind::Segmented));
+            let img = take(&gl, &mut r, &s, Kind::Segmented, Some(centre(frame)), &sample(Kind::Segmented));
             save_crop(&format!("segmented-{look}-held"), &img, &s, frame);
             let third = |ui: &mut Ui| {
                 let theme = ui.theme;
                 ui.motion.set_theme(&theme);
                 draw_segmented(ui, &samples::segmented_parts(&s), &samples::values::SEGMENTS, 2);
             };
-            let img = take(&gl, &mut r, &s, None, &third);
+            let img = take(&gl, &mut r, &s, Kind::Segmented, None, &third);
             save_crop(&format!("segmented-{look}-selected-third"), &img, &s, frame);
             // Slider.
             let touch = samples::slider_parts(&s);
             let knob_at = (touch.x + touch.w * samples::values::SLIDER_FRAC, touch.y + touch.h * 0.5);
-            let img = take(&gl, &mut r, &s, None, &sample(Kind::Slider));
+            let img = take(&gl, &mut r, &s, Kind::Slider, None, &sample(Kind::Slider));
             save_crop(&format!("slider-{look}-resting"), &img, &s, touch);
             let held = |ui: &mut Ui| {
                 let theme = ui.theme;
                 ui.motion.set_theme(&theme);
                 draw_slider(ui, samples::slider_parts(&s), &Slider { frac: samples::values::SLIDER_FRAC, from_right: false, held: true });
             };
-            let img = take(&gl, &mut r, &s, Some(knob_at), &held);
+            let img = take(&gl, &mut r, &s, Kind::Slider, Some(knob_at), &held);
             save_crop(&format!("slider-{look}-held"), &img, &s, touch);
+        }
+    }
+}
+
+/// The row's end fades into the page colour: on the plain page the last column is the page and
+/// there is no hard edge anywhere inside the fade or after it.
+#[test]
+fn the_chip_rows_end_fades_into_the_page_colour_with_no_hard_edge() {
+    let (gl, mut r) = require_gpu();
+    for variant in [0, 1, 3] {
+        let s = samples::setup(variant, Size::Phone);
+        let (d, w) = (s.screen.d, s.screen.w as u32);
+        let mut m = motion_for(&s.theme);
+        let (img, _, _) = shot(&gl, &mut r, &s, &mut m, |ui| samples::draw(ui, Kind::Chips, 0.0, Words::Normal));
+        let bg = s.theme.palette().bg;
+        let page = [(bg >> 16) as i32, (bg >> 8 & 0xFF) as i32, (bg & 0xFF) as i32];
+        let row = samples::chips_parts(&s);
+        assert!(row.fade, "the sample's last chip runs past the row's end");
+        let (y0, h) = (row.rects[0].y, row.rects[0].h);
+        let name = VARIANTS[variant].0;
+        let col = |x: u32, y: u32| {
+            let p = px(&img, w, x, y);
+            [p[0] as i32, p[1] as i32, p[2] as i32]
+        };
+        let dist = |a: [i32; 3], b: [i32; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).sum::<i32>();
+        let right = row.right as u32;
+        // Rows of pixels through the chips, clear of their words: near the top and near the foot.
+        for y in [y0 + 5.0 * d, y0 + h - 5.0 * d] {
+            let y = y as u32;
+            // From the start of the fade to the screen's edge, neighbours differ by a small step only.
+            let from = right - (gp::CHIP_FADE_DP * d) as u32;
+            let mut worst = 0;
+            for x in from..w - 1 {
+                worst = worst.max(dist(col(x, y), col(x + 1, y)));
+            }
+            assert!(worst <= 40, "{name}: a hard edge of {worst} inside the fade, row y={y}");
+            // At the end of the fade the page colour, to within the last slice's sliver.
+            assert!(dist(col(right - 1, y), page) <= 12, "{name}: the fade's last column {:?} is not the page {page:?}", col(right - 1, y));
         }
     }
 }

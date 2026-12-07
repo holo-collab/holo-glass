@@ -256,5 +256,5 @@ impl ListLayout {
 
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "wgpu", feature = "samples"))]
+#[cfg(test)]
 mod draw_tests;

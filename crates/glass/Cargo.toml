@@ -13,4 +13,6 @@ wgpu = ["holo-glass-platform/wgpu"]
 samples = []
 
 [dev-dependencies]
+# The picture tests draw on the real card through wgpu, whatever features the build asked for.
+holo-glass-platform = { path = "../platform", features = ["wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

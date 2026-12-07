@@ -90,5 +90,5 @@ pub fn slider_value_at(touch: Rect, x: f32, from_right: bool) -> f32 {
 
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "wgpu", feature = "samples"))]
+#[cfg(test)]
 mod draw_tests;

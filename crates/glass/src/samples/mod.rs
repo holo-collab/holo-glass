@@ -162,7 +162,9 @@ pub fn chips_parts(s: &SampleSetup) -> crate::controls::ChipRow {
 /// `chips_parts` with the chips' words measured by `measure` (pixels).
 pub fn chips_parts_with(s: &SampleSetup, measure: Measure) -> crate::controls::ChipRow {
     let d = s.screen.d;
-    let (left, top, right) = column(s);
+    // Holo Manga's chip row runs to the page's edge (its first chip is the margin in), and fades there.
+    let (left, top, _) = column(s);
+    let right = s.screen.w;
     let ws: Vec<f32> = values::CHIPS.iter().map(|c| measure(c, crate::palette::Role::Chip)).collect();
     crate::controls::chip_row(left, top, right, &ws, values::CHIPS_SCROLL_DP * d, d)
 }
@@ -390,6 +392,37 @@ pub fn frame(kind: Kind, s: &SampleSetup) -> (Rect, f32) {
     }
 }
 
+/// What lies behind a sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+    /// The theme's plain page colour: how Holo Manga draws the piece.
+    Page,
+    /// The busy sample picture: for glass over content.
+    Picture,
+}
+
+/// The backdrop each kind is sampled on. Only glass over content (floating buttons and capsules,
+/// the slider as it is drawn over video, sheets, lists, bars, menus, toasts) sits on the busy
+/// picture; everything else sits on the plain page.
+pub fn backdrop(kind: Kind) -> Backdrop {
+    match kind {
+        Kind::Switch | Kind::Chips | Kind::Segmented | Kind::Rows | Kind::SearchField | Kind::Progress => Backdrop::Page,
+        _ => Backdrop::Picture,
+    }
+}
+
+/// Draws the backdrop of `kind` over the whole screen.
+pub fn draw_backdrop(ui: &mut crate::ui::Ui, kind: Kind) {
+    let (w, h, d) = (ui.screen.w, ui.screen.h, ui.screen.d);
+    match backdrop(kind) {
+        Backdrop::Picture => page::sample_page(ui.batch, w, h, d),
+        Backdrop::Page => {
+            let bg = ui.pal().bg;
+            ui.batch.rect(Rect::new(0.0, 0.0, w, h), holo_glass_draw::Rgba::hex(bg), 0.0);
+        }
+    }
+}
+
 /// How the words of a sample are chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Words {
@@ -417,7 +450,7 @@ pub struct Drawn {
 pub fn draw(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32, _words: Words) -> Drawn {
     let theme = ui.theme;
     ui.motion.set_theme(&theme);
-    page::sample_page(ui.batch, ui.screen.w, ui.screen.h, ui.screen.d);
+    draw_backdrop(ui, kind);
     draw_piece_at(ui, kind, scroll_frac)
 }
 
@@ -507,6 +540,45 @@ fn draw_switches(ui: &mut crate::ui::Ui, s: &SampleSetup) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn only_glass_over_content_sits_on_the_busy_picture() {
+        use Kind::*;
+        for k in [Button, Slider, List, Sheet, Alert, TextDialog, Menu, TopBar, TabBar, Toast] {
+            assert_eq!(backdrop(k), Backdrop::Picture, "{k:?}");
+        }
+        for k in [Switch, Chips, Segmented, Rows, SearchField, Progress] {
+            assert_eq!(backdrop(k), Backdrop::Page, "{k:?}");
+        }
+        for k in Kind::ALL {
+            let _ = backdrop(k);
+        }
+    }
+
+    /// A kind on the page has the theme's page colour all round it, in every look and size.
+    #[test]
+    fn page_kinds_sit_on_the_themes_plain_page_colour() {
+        let (gl, mut r) = crate::test_gpu::require_gpu();
+        for variant in 0..VARIANTS.len() {
+            for size in Size::ALL {
+                let s = setup(variant, size);
+                let bg = s.theme.palette().bg;
+                let want = [(bg >> 16) as i32, (bg >> 8 & 0xFF) as i32, (bg & 0xFF) as i32];
+                for kind in Kind::ALL.into_iter().filter(|k| backdrop(*k) == Backdrop::Page) {
+                    let mut m = crate::motion::Motion::new();
+                    let (img, _, drawn) = crate::test_gpu::shot(&gl, &mut r, &s, &mut m, |ui| draw(ui, kind, 0.0, Words::Normal));
+                    let w = s.screen.w as usize;
+                    for (x, y) in [(2.0, s.screen.top_ins * 0.5), (s.screen.w - 3.0, s.screen.h - 3.0), (s.screen.w - 3.0, 2.0)] {
+                        let i = (y as usize * w + x as usize) * 4;
+                        let got = [img[i] as i32, img[i + 1] as i32, img[i + 2] as i32];
+                        assert!((0..3).all(|k| (got[k] - want[k]).abs() <= 2), "{kind:?} {} {size:?}: {got:?} is not the page colour {want:?}, frame {:?}", VARIANTS[variant].0, drawn.frame);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn portable_sample_files_import_only_the_drawing_basics() {
         let values = include_str!("values.rs");

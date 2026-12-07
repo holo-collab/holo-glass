@@ -375,9 +375,6 @@ mod pictures {
 
     #[test]
     fn list_pictures_in_every_look_and_state() {
-        if std::env::var("HG_SHOTS").is_err() {
-            return;
-        }
         let (gl, mut r) = require_gpu();
         for (look, variant) in [("modern-light", 1), ("modern-dark", 0), ("classic", 3)] {
             let s = samples::setup(variant, Size::Phone);
@@ -399,7 +396,7 @@ mod pictures {
             let mut m = motion_for(&s);
             let mut area = Rect::default();
             let (img, _, _) = shot(&gl, &mut r, &s, &mut m, |ui| {
-                samples::page::sample_page(ui.batch, s.screen.w, s.screen.h, d);
+                samples::draw_backdrop(ui, Kind::Rows);
                 let theme = ui.theme;
                 let lines = measure_desc_lines(ui.r, &card, s.screen.w, &theme, d);
                 let ends = end_button_widths(ui.r, &card, &theme, d);

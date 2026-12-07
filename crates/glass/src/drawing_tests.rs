@@ -42,12 +42,15 @@ fn every_kind_draws_a_panel_over_the_sample_picture_in_every_variant() {
                 let (img, instances, drawn) = shot(&gl, &mut r, &s, &mut motion, |ui| samples::draw(ui, kind, 0.0, Words::Normal));
                 let (frame, radius) = samples::frame(kind, &s);
                 assert_eq!((drawn.kind, drawn.frame, drawn.radius), (kind, frame, radius));
-                assert!(instances.len() > 40, "{kind:?}: only {} instances", instances.len());
+                // The busy picture alone is dozens of pieces; the plain page (what Holo Manga
+                // draws the switch, chips, segmented picker and rows on) is one.
+                let busy = samples::backdrop(kind) == samples::Backdrop::Picture;
+                assert!(instances.len() > if busy { 40 } else { 2 }, "{kind:?}: only {} instances", instances.len());
                 let (w, h) = (s.screen.w as u32, s.screen.h as u32);
                 assert_eq!(img.len() as u32, w * h * 4);
                 // The picture is not one flat colour.
                 let a = px(&img, w, 3, 3);
-                assert!((0..w).step_by(37).any(|x| px(&img, w, x, h / 2) != a), "{kind:?} drew a blank picture");
+                assert!((0..h).step_by(29).any(|y| (0..w).step_by(37).any(|x| px(&img, w, x, y) != a)), "{kind:?} drew a blank picture");
             }
         }
     }

@@ -18,11 +18,11 @@ pub mod icons;
 pub mod glass;
 pub mod text;
 pub mod ui;
-#[cfg(all(test, feature = "wgpu"))]
+#[cfg(test)]
 pub(crate) mod test_gpu;
-#[cfg(all(test, feature = "wgpu"))]
+#[cfg(test)]
 mod glass_screen_tests;
-#[cfg(all(test, feature = "wgpu"))]
+#[cfg(test)]
 mod drawing_tests;
-#[cfg(feature = "samples")]
+#[cfg(any(feature = "samples", test))]
 pub mod samples;
