@@ -50,9 +50,139 @@ pub fn setup(variant: usize, size: Size) -> SampleSetup {
     SampleSetup { theme, screen: Screen { w, h, d, top_ins: 24.0 * d, bot_ins: 16.0 * d, keyboard_h: 0.0 } }
 }
 
+/// Where the sample parts start: left edge, top and right edge, in pixels.
+pub(crate) fn column(s: &SampleSetup) -> (f32, f32, f32) {
+    let d = s.screen.d;
+    (values::SIDE_DP * d, s.screen.top_ins + values::HEADER_DP * d, s.screen.w - values::SIDE_DP * d)
+}
+
+fn words(text: &str, d: f32) -> f32 {
+    text.chars().count() as f32 * values::LETTER_DP * d
+}
+
+fn union(rects: &[Rect]) -> Rect {
+    let x0 = rects.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+    let y0 = rects.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+    let x1 = rects.iter().map(|r| r.x + r.w).fold(f32::MIN, f32::max);
+    let y1 = rects.iter().map(|r| r.y + r.h).fold(f32::MIN, f32::max);
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// The seven button parts, laid left to right and wrapped at the right edge: their rectangles.
+pub fn button_parts(s: &SampleSetup) -> Vec<Rect> {
+    use crate::controls::{Button, ButtonKind, ButtonSize, button_rect, capsule, round_button, text_capsule};
+    type Make<'a> = Box<dyn Fn(f32, f32) -> Rect + 'a>;
+    let d = s.screen.d;
+    let (left, top, right) = column(s);
+    let gap = values::STACK_GAP_DP * d;
+    let theme = s.theme;
+    let mut makers: Vec<Make> = Vec::new();
+    let specs = [
+        (values::BUTTON_PRIMARY, ButtonKind::Primary, false, ButtonSize::Main),
+        (values::BUTTON_TINTED, ButtonKind::Tinted, false, ButtonSize::Row),
+        (values::BUTTON_QUIET, ButtonKind::Quiet, false, ButtonSize::Standard),
+        (values::BUTTON_DANGER, ButtonKind::Quiet, true, ButtonSize::Row),
+    ];
+    for (label, kind, danger, size) in specs {
+        makers.push(Box::new(move |r, cy| {
+            button_rect(&Button { label, kind, danger, size }, r, cy, words(label, d), &theme, d)
+        }));
+    }
+    makers.push(Box::new(move |r, cy| capsule(r, cy, values::CAPSULE_BUTTONS, d).rect));
+    makers.push(Box::new(move |r, cy| round_button(r - 44.0 * d, cy, d)));
+    makers.push(Box::new(move |r, cy| text_capsule(r, cy, words(values::BUTTON_TEXT_CAPSULE, d), d)));
+    let (mut x, mut y, mut row_h) = (left, top, 0.0f32);
+    let mut out = Vec::new();
+    for make in &makers {
+        let probe = make(0.0, 0.0);
+        if x > left && x + probe.w > right {
+            x = left;
+            y += row_h + gap;
+            row_h = 0.0;
+        }
+        out.push(make(x + probe.w, y + probe.h * 0.5));
+        x += probe.w + gap;
+        row_h = row_h.max(probe.h);
+    }
+    out
+}
+
+fn button_frame(s: &SampleSetup) -> (Rect, f32) {
+    let parts = button_parts(s);
+    let f = union(&parts);
+    let r = parts.iter().map(|p| p.h * 0.5).fold(0.0, f32::max);
+    (f, r)
+}
+
+/// The switch rows (their switches) and tick rows (their ticks), stacked on the right.
+pub fn switch_parts(s: &SampleSetup) -> Vec<Rect> {
+    use crate::controls::{switch_rect, tick_rect};
+    let d = s.screen.d;
+    let (_, top, right) = column(s);
+    let row = 56.0 * d;
+    let mut out = Vec::new();
+    for i in 0..values::SWITCH_ROWS.len() {
+        out.push(switch_rect(right, top + row * (i as f32 + 0.5), d));
+    }
+    for i in 0..values::TICK_ROWS.len() {
+        let n = (values::SWITCH_ROWS.len() + i) as f32;
+        out.push(tick_rect(right - 12.0 * d, top + row * (n + 0.5), d));
+    }
+    out
+}
+
+fn switch_frame(s: &SampleSetup) -> (Rect, f32) {
+    let parts = switch_parts(s);
+    (union(&parts), 14.0 * s.screen.d)
+}
+
+pub fn chips_parts(s: &SampleSetup) -> crate::controls::ChipRow {
+    let d = s.screen.d;
+    let (left, top, right) = column(s);
+    let ws: Vec<f32> = values::CHIPS.iter().map(|c| words(c, d)).collect();
+    crate::controls::chip_row(left, top, right, &ws, values::CHIPS_SCROLL_DP * d, d)
+}
+
+fn chips_frame(s: &SampleSetup) -> (Rect, f32) {
+    let row = chips_parts(s);
+    let (left, _, _) = column(s);
+    let h = row.rects[0].h;
+    // The row is cut at its right end; what is seen is the window.
+    (Rect::new(left, row.rects[0].y, row.right - left, h), h * 0.5)
+}
+
+pub fn segmented_parts(s: &SampleSetup) -> crate::controls::Segmented {
+    let d = s.screen.d;
+    let (left, top, _) = column(s);
+    crate::controls::segmented(left, top, values::SEGMENT_W_DP * d, values::SEGMENTS.len(), d)
+}
+
+fn segmented_frame(s: &SampleSetup) -> (Rect, f32) {
+    let seg = segmented_parts(s);
+    (seg.track, seg.track.h * 0.5)
+}
+
+/// The slider's touch area: full width, 44 dp high.
+pub fn slider_parts(s: &SampleSetup) -> Rect {
+    let d = s.screen.d;
+    let (left, top, right) = column(s);
+    Rect::new(left, top, right - left, 44.0 * d)
+}
+
+fn slider_frame(s: &SampleSetup) -> (Rect, f32) {
+    let t = slider_parts(s);
+    (t, t.h * 0.5)
+}
+
 /// The piece's frame and corner radius, from layout only.
-pub fn frame(kind: Kind, _s: &SampleSetup) -> (Rect, f32) {
+pub fn frame(kind: Kind, s: &SampleSetup) -> (Rect, f32) {
     match kind {
+        Kind::Button => button_frame(s),
+        Kind::Switch => switch_frame(s),
+        Kind::Chips => chips_frame(s),
+        Kind::Segmented => segmented_frame(s),
+        Kind::Slider => slider_frame(s),
+        #[allow(unreachable_patterns)]
         _ => unimplemented!("{kind:?} has no sample yet"),
     }
 }
