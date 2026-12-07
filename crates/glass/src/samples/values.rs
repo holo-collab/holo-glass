@@ -42,3 +42,26 @@ pub const LIST_CURRENT: usize = 12;
 pub const LIST_MARKED: usize = 30;
 pub const LIST_HEADINGS: [usize; 2] = [1, 21];
 pub const LIST_HEADING_NAMES: [&str; 2] = ["Earlier", "Later"];
+
+pub const SHEET_TITLE: &str = "Sort by";
+pub const SHEET_ROWS: [&str; 3] = ["Name", "Date added", "Size"];
+pub const SHEET_CHOSEN: usize = 0;
+pub const SHEET_CANCEL: &str = "Cancel";
+
+pub const ALERT_TITLE: &str = "Delete three items?";
+pub const ALERT_MESSAGE: &str = "They will be removed from this device. You can add them again later from your list.";
+pub const ALERT_CANCEL: &str = "Cancel";
+pub const ALERT_GO: &str = "Delete";
+
+pub const TEXT_TITLE: &str = "Rename";
+pub const TEXT_MESSAGE: &str = "Give it a new name.";
+pub const TEXT_VALUE: &str = "Blue folder";
+pub const TEXT_HINT: &str = "Name";
+pub const TEXT_CANCEL: &str = "Cancel";
+pub const TEXT_GO: &str = "OK";
+
+pub const MENU_LABELS: [&str; 5] = ["Share", "Copy", "Move", "Rename", "Delete"];
+/// The item with a rule above it, and the dangerous one.
+pub const MENU_RULE_BEFORE: usize = 3;
+pub const MENU_DANGER: usize = 4;
+pub const MENU_W_DP: f32 = 240.0;

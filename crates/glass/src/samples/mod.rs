@@ -241,6 +241,41 @@ fn list_frame_of(s: &SampleSetup) -> (Rect, f32) {
     (list_parts(s).frame.panel, crate::glass_parts::SHEET_R_DP * s.screen.d)
 }
 
+/// The sample sheet.
+pub fn sheet_parts(s: &SampleSetup) -> crate::overlays::SheetLayout {
+    let sheet = crate::overlays::Sheet { title: values::SHEET_TITLE, rows: &values::SHEET_ROWS, chosen: Some(values::SHEET_CHOSEN), cancel: Some(values::SHEET_CANCEL) };
+    crate::overlays::sheet_layout(&sheet, &s.screen)
+}
+
+pub fn alert_parts(s: &SampleSetup) -> crate::overlays::AlertLayout {
+    let a = crate::overlays::Alert { title: values::ALERT_TITLE, message: values::ALERT_MESSAGE, cancel: Some(values::ALERT_CANCEL), go: values::ALERT_GO, danger: true };
+    crate::overlays::alert_layout(&a, &s.screen)
+}
+
+/// The sample text dialog, with the keyboard down (the screen's own `keyboard_h`).
+pub fn text_dialog_parts(s: &SampleSetup) -> crate::glass_parts::TextDialog {
+    let t = crate::overlays::TextEntry { title: values::TEXT_TITLE, message: values::TEXT_MESSAGE, text: values::TEXT_VALUE, hint: values::TEXT_HINT, error: false, cancel: values::TEXT_CANCEL, go: values::TEXT_GO };
+    crate::overlays::text_entry_layout(&t, &s.screen)
+}
+
+/// The capsule the sample menu hangs from: the top right button of a header.
+pub fn menu_anchor(s: &SampleSetup) -> Rect {
+    let d = s.screen.d;
+    crate::glass_parts::capsule(s.screen.w - crate::glass_parts::SIDE_DP * d, crate::glass_parts::header_cy(s.screen.top_ins, d), 1, d).rect
+}
+
+pub fn menu_parts(s: &SampleSetup) -> crate::overlays::MenuLayout {
+    use crate::icons::{Icon, LineIcon};
+    use crate::overlays::{Menu, MenuItem, menu_layout};
+    let icons = [LineIcon::Copy, LineIcon::Copy, LineIcon::Down, LineIcon::Tag, LineIcon::Trash];
+    let items: Vec<MenuItem> = values::MENU_LABELS
+        .iter()
+        .enumerate()
+        .map(|(i, &label)| MenuItem { label, icon: Some(Icon::Line(icons[i])), danger: i == values::MENU_DANGER, rule_before: i == values::MENU_RULE_BEFORE })
+        .collect();
+    menu_layout(&Menu { items: &items }, menu_anchor(s), values::MENU_W_DP * s.screen.d, &s.screen, None)
+}
+
 /// The piece's frame and corner radius, from layout only.
 pub fn frame(kind: Kind, s: &SampleSetup) -> (Rect, f32) {
     match kind {
@@ -251,6 +286,10 @@ pub fn frame(kind: Kind, s: &SampleSetup) -> (Rect, f32) {
         Kind::Slider => slider_frame(s),
         Kind::Rows => rows_frame(s),
         Kind::List => list_frame_of(s),
+        Kind::Sheet => (sheet_parts(s).sheet, crate::glass_parts::SHEET_R_DP * s.screen.d),
+        Kind::Alert => (alert_parts(s).panel, crate::glass_parts::DIALOG_R_DP * s.screen.d),
+        Kind::TextDialog => (text_dialog_parts(s).panel, crate::glass_parts::DIALOG_R_DP * s.screen.d),
+        Kind::Menu => (menu_parts(s).menu, crate::glass_parts::MENU_R_DP * s.screen.d),
         #[allow(unreachable_patterns)]
         _ => unimplemented!("{kind:?} has no sample yet"),
     }

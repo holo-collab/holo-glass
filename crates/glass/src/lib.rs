@@ -10,6 +10,7 @@ pub mod glass_parts;
 pub mod kind;
 pub mod lists;
 pub mod modal;
+pub mod overlays;
 pub mod screen;
 pub mod ui_parts;
 pub mod icons;
