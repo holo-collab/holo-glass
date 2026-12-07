@@ -1,0 +1,8 @@
+target/
+docs/
+*.apk
+demo/android/.gradle/
+demo/android/build/
+demo/android/app/build/
+demo/android/local.properties
+demo/android/app/src/main/jniLibs/
