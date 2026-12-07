@@ -1,0 +1,16 @@
+[package]
+name = "holo-glass"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+holo-glass-draw = { path = "../draw" }
+holo-glass-platform = { path = "../platform" }
+glow = "0.18"
+
+[features]
+wgpu = ["holo-glass-platform/wgpu"]
+samples = []
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
