@@ -1,11 +1,22 @@
 //! The demo's app logic: what is on screen, what a touch does, and the frames it asks for. No
 //! Android in here, so the host's picture tests run the very code the phone runs.
 
-use crate::screens::Tab;
-use holo_glass::bars::{draw_tab_bar, tab_bar_layout, TabBar, TabItem};
+use std::collections::VecDeque;
+
+use crate::screens::{content_top, page, Control, Cx, Model, Tab, LOOK_WORDS, SIZES};
+use holo_glass::bars::{
+    draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, draw_top_bar_scrolled, search_layout, tab_bar_layout, toast_hit, toast_layout, SearchField, SearchHit, TabBar, TabItem, ToastHit, TopBar,
+};
 use holo_glass::frame_clock::FrameClock;
+use holo_glass::glass_parts::{self as gp, HeaderKind, TextDialog};
+use holo_glass::lists::{draw_list, list_layout, List, ListHit, ListLayout, ListPlace};
+use holo_glass::modal::{in_gesture_strip, route, Route};
 use holo_glass::motion::{Channel, Motion};
-use holo_glass::samples::page::sample_page;
+use holo_glass::overlays::{
+    alert_layout, draw_alert, draw_menu, draw_sheet, draw_text_entry, menu_layout, sheet_layout, text_entry_hit, text_entry_layout, Alert, AlertHit, AlertLayout, Menu, MenuHit, MenuLayout, Sheet, SheetHit, SheetLayout,
+    TextEntry, TextHit,
+};
+use holo_glass::samples::{self, values};
 use holo_glass::screen::Screen;
 use holo_glass::theme::{Look, Theme, ThemeMode};
 use holo_glass::ui::Ui;
@@ -42,25 +53,137 @@ pub struct FieldRequest {
     pub hint_ink: u32,
 }
 
+/// What opens over the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overlay {
+    Sheet,
+    Alert,
+    Notice,
+    Rename,
+    List,
+    Menu,
+}
+
+impl Overlay {
+    fn channel(self) -> Channel {
+        if self == Overlay::Menu { Channel::Menu } else { Channel::Sheet }
+    }
+}
+
+/// Where an open overlay's parts are.
+enum Lay {
+    Sheet(SheetLayout),
+    Alert(AlertLayout),
+    Text(TextDialog),
+    List(ListLayout),
+    Menu(MenuLayout),
+}
+
+impl Lay {
+    fn shape(&self) -> Rect {
+        match self {
+            Lay::Sheet(l) => l.shape(),
+            Lay::Alert(l) => l.shape(),
+            Lay::Text(l) => l.panel,
+            Lay::List(l) => l.frame.panel,
+            Lay::Menu(l) => l.shape(),
+        }
+    }
+}
+
+/// What a finger went down on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Nothing,
+    Tab(usize),
+    Page(Control),
+    Search(SearchHit),
+    Toast(ToastHit),
+    OutsideClose,
+    Sheet(SheetHit),
+    Alert(AlertHit),
+    Text(TextHit),
+    List(ListHit),
+    Menu(MenuHit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drag {
+    None,
+    Page,
+    List,
+    Slider,
+}
+
+struct Touch {
+    target: Target,
+    down: (f32, f32),
+    last_y: f32,
+    drag: Drag,
+    down_now: bool,
+}
+
+/// How long a message stays, in seconds of the frame clock.
+const TOAST_SECONDS: f32 = 3.0;
+/// A finger must move this far (dp) before it is a drag and not a tap.
+const SLOP_DP: f32 = 8.0;
+
 pub struct DemoApp {
+    model: Model,
     screen: Screen,
-    look: Look,
-    mode: ThemeMode,
-    system_dark: bool,
-    frosted: bool,
-    reduce_motion: bool,
-    tab: Tab,
     motion: Motion,
     clock: FrameClock,
+    scroll: [f32; 7],
+    list_scroll: f32,
+    /// Open now (what touches go to) and drawn now (it stays drawn while it closes).
+    overlay: Option<Overlay>,
+    shown: Option<Overlay>,
+    /// A message: how long it has been up, and which kind is still drawn.
+    toast: Option<(bool, f32)>,
+    toast_shown: Option<bool>,
+    toast_geo: Option<(Rect, Option<Rect>)>,
+    phase: f32,
     /// An input changed what is drawn: the next frame draws.
     redraw: bool,
     /// The frame just stepped has something to draw.
     draw_wanted: bool,
-    /// Where a touch went down on the tab bar, until it comes up.
-    tab_down: Option<usize>,
+    touch: Touch,
+    press_at: (f32, f32),
+    /// The page's controls as last laid out, and whether something has changed since.
+    hits: Vec<(Control, Rect)>,
+    hits_stale: bool,
+    content_h: f32,
+    reduce_touched: bool,
+    search_focus: bool,
+    search_wait: bool,
+    search_refocus: bool,
+    search_sent: Option<[i32; 4]>,
+    dialog_sent: Option<[i32; 4]>,
+    pending: VecDeque<FieldRequest>,
     native_text: bool,
     gesture: Option<(f32, f32)>,
     bars_sent: Option<bool>,
+}
+
+fn alert_spec(o: Overlay) -> Alert<'static> {
+    if o == Overlay::Notice {
+        Alert { title: "Saved", message: "Your change is kept.", cancel: None, go: "OK", danger: false }
+    } else {
+        // A shorter message than the kit's sample, so it fits its box in whole on a narrow phone.
+        Alert { title: values::ALERT_TITLE, message: "They will be removed from this device.", cancel: Some(values::ALERT_CANCEL), go: values::ALERT_GO, danger: true }
+    }
+}
+
+fn text_spec<'a>(text: &'a str, hint: &'a str) -> TextEntry<'a> {
+    TextEntry { title: values::TEXT_TITLE, message: values::TEXT_MESSAGE, text, hint, error: false, cancel: values::TEXT_CANCEL, go: values::TEXT_GO }
+}
+
+fn sheet_spec(chosen: usize) -> Sheet<'static> {
+    Sheet { title: values::SHEET_TITLE, rows: &values::SHEET_ROWS, chosen: Some(chosen), cancel: Some(values::SHEET_CANCEL) }
+}
+
+fn round4(r: Rect) -> [i32; 4] {
+    [r.x.round() as i32, r.y.round() as i32, r.w.round() as i32, r.h.round() as i32]
 }
 
 impl DemoApp {
@@ -68,40 +191,45 @@ impl DemoApp {
         let mut motion = Motion::new();
         motion.place(Channel::TabX, 0.0);
         DemoApp {
+            model: Model::new(),
             screen: Screen { d, ..Screen::default() },
-            look: Look::Modern,
-            mode: ThemeMode::System,
-            system_dark: true,
-            frosted: true,
-            reduce_motion: false,
-            tab: Tab::Buttons,
             motion,
             clock: FrameClock::default(),
+            scroll: [0.0; 7],
+            list_scroll: 0.0,
+            overlay: None,
+            shown: None,
+            toast: None,
+            toast_shown: None,
+            toast_geo: None,
+            phase: 0.0,
             redraw: true,
             draw_wanted: false,
-            tab_down: None,
+            touch: Touch { target: Target::Nothing, down: (0.0, 0.0), last_y: 0.0, drag: Drag::None, down_now: false },
+            press_at: (0.0, 0.0),
+            hits: Vec::new(),
+            hits_stale: true,
+            content_h: 0.0,
+            reduce_touched: false,
+            search_focus: false,
+            search_wait: false,
+            search_refocus: false,
+            search_sent: None,
+            dialog_sent: None,
+            pending: VecDeque::new(),
             native_text: false,
             gesture: None,
             bars_sent: None,
         }
     }
 
-    pub fn screen(&self) -> Screen {
-        self.screen
-    }
-
-    pub fn tab(&self) -> Tab {
-        self.tab
-    }
-
-    pub fn theme(&self) -> Theme {
-        Theme { look: self.look, mode: self.mode, system_dark: self.system_dark, frosted: self.frosted, reduce_motion: self.reduce_motion }
-    }
+    // ---- what the host tells the app ----
 
     /// The phone draws typed words itself (its typing line lies over the field); the host's
     /// pictures draw them here.
     pub fn set_native_text(&mut self, on: bool) {
         self.native_text = on;
+        self.redraw = true;
     }
 
     /// The screen's refresh rate, when the host knows it.
@@ -124,91 +252,332 @@ impl DemoApp {
     pub fn resize(&mut self, w: f32, h: f32) {
         self.screen.w = w;
         self.screen.h = h;
-        self.redraw = true;
+        self.relayout();
     }
 
     pub fn set_insets(&mut self, top: f32, bottom: f32) {
         self.screen.top_ins = top;
         self.screen.bot_ins = bottom;
-        self.redraw = true;
+        self.relayout();
     }
 
     pub fn set_keyboard(&mut self, h: f32) {
         self.screen.keyboard_h = h.max(0.0);
-        self.redraw = true;
+        self.relayout();
+        self.sync_fields();
     }
 
+    /// The phone's light or dark, and its Reduce motion (which the Reduce motion switch starts at).
     pub fn set_system(&mut self, dark: bool, reduce_motion: bool) {
-        self.system_dark = dark;
-        self.reduce_motion = reduce_motion;
-        self.motion.set_theme(&self.theme());
+        self.model.system_dark = dark;
+        if !self.reduce_touched {
+            self.model.reduce_motion = reduce_motion;
+        }
+        self.retheme();
+    }
+
+    fn relayout(&mut self) {
+        self.hits_stale = true;
         self.redraw = true;
     }
 
-    pub fn touch(&mut self, kind: TouchKind, x: f32, y: f32) {
-        let bar = tab_bar_layout(Tab::ALL.len(), &self.screen);
-        match kind {
-            TouchKind::Down => self.tab_down = bar.hit(x, y, self.screen.d),
-            TouchKind::Up => {
-                if let (Some(was), Some(now)) = (self.tab_down.take(), bar.hit(x, y, self.screen.d)) {
-                    if was == now {
-                        self.tab = Tab::ALL[now];
-                        self.motion.aim(Channel::TabX, now as f32);
-                    }
-                }
-            }
-            TouchKind::Cancel => self.tab_down = None,
-            TouchKind::Move => {}
+    fn retheme(&mut self) {
+        let t = self.theme();
+        self.motion.set_theme(&t);
+        self.relayout();
+    }
+
+    // ---- what the tests and the picture path ask ----
+
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.model.tab
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.model.theme()
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    pub fn motion(&self) -> &Motion {
+        &self.motion
+    }
+
+    pub fn overlay(&self) -> Option<Overlay> {
+        self.overlay
+    }
+
+    pub fn scroll(&self) -> f32 {
+        self.scroll[self.model.tab.index()]
+    }
+
+    /// Every control of this screen as laid out now, in pixels on the screen (some may be
+    /// scrolled out of sight).
+    pub fn controls(&mut self) -> Vec<(Control, Rect)> {
+        self.ensure_hits();
+        let mut out = self.hits.clone();
+        if self.model.tab == Tab::Fields {
+            out.push((Control::SearchButton, search_layout(&self.screen, false, 0.0).button));
         }
+        out
+    }
+
+    pub fn control_rect(&mut self, c: Control) -> Option<Rect> {
+        self.controls().into_iter().find(|(k, _)| *k == c).map(|(_, r)| r)
+    }
+
+    /// The open piece's shape, as laid out now.
+    pub fn modal_rect(&mut self) -> Option<Rect> {
+        self.overlay.map(|o| self.overlay_lay(o).shape())
+    }
+
+    // ---- laying the page out ----
+
+    fn theme_now(&self) -> Theme {
+        self.model.theme()
+    }
+
+    fn viewport_bottom(&self) -> f32 {
+        tab_bar_layout(Tab::ALL.len(), &self.screen).top() - 12.0 * self.screen.d
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (content_top(&self.screen) + self.content_h - self.viewport_bottom()).max(0.0)
+    }
+
+    /// Lays the page out again without drawing (words measured at a fixed width per letter) when
+    /// something changed since the last layout. A drawn frame lays it out with the real words.
+    fn ensure_hits(&mut self) {
+        for _ in 0..2 {
+            if !self.hits_stale {
+                return;
+            }
+            let (theme, i) = (self.theme_now(), self.model.tab.index());
+            let top = content_top(&self.screen) - self.scroll[i];
+            let mut cx = Cx::new(None, theme, self.screen, 0.0);
+            let bottom = page(&mut cx, &self.model, top);
+            self.hits = std::mem::take(&mut cx.hits);
+            self.content_h = bottom - top;
+            self.hits_stale = false;
+            self.clamp_scroll();
+        }
+    }
+
+    fn clamp_scroll(&mut self) {
+        let i = self.model.tab.index();
+        let s = self.scroll[i].clamp(0.0, self.max_scroll());
+        if s != self.scroll[i] {
+            self.scroll[i] = s;
+            self.hits_stale = true;
+            self.redraw = true;
+        }
+    }
+
+    // ---- the open piece ----
+
+    fn menu_anchor(&mut self) -> Rect {
+        self.control_rect(Control::MenuButton).unwrap_or_else(|| Rect::new(self.screen.w - 16.0 * self.screen.d - 44.0 * self.screen.d, self.screen.top_ins, 44.0 * self.screen.d, 44.0 * self.screen.d))
+    }
+
+    fn overlay_layout(&self, o: Overlay, anchor: Rect) -> Lay {
+        let s = self.screen;
+        match o {
+            Overlay::Sheet => Lay::Sheet(sheet_layout(&sheet_spec(self.model.sheet_choice), &s)),
+            Overlay::Alert | Overlay::Notice => Lay::Alert(alert_layout(&alert_spec(o), &s)),
+            Overlay::Rename => Lay::Text(text_entry_layout(&text_spec("", values::TEXT_HINT), &s)),
+            Overlay::List => {
+                let words = samples::ListWords::new();
+                let cur = self.model.list_current;
+                let line = |i: usize| {
+                    let mut l = words.line(i);
+                    l.current = i == cur;
+                    l
+                };
+                let list = List { title: values::LIST_TITLE, count: values::LIST_COUNT, rows: values::LIST_ROWS, line: &line, scroll: 0.0 };
+                Lay::List(list_layout(&list, ListPlace::Sheet, &s))
+            }
+            Overlay::Menu => {
+                let items = samples::menu_items();
+                let bar_top = tab_bar_layout(Tab::ALL.len(), &s).top();
+                Lay::Menu(menu_layout(&Menu { items: &items }, anchor, values::MENU_W_DP * s.d, &s, Some(bar_top)))
+            }
+        }
+    }
+
+    /// The open piece's layout from where the page has its controls now.
+    fn overlay_lay(&mut self, o: Overlay) -> Lay {
+        let anchor = if o == Overlay::Menu { self.menu_anchor() } else { Rect::default() };
+        self.overlay_layout(o, anchor)
+    }
+
+    fn open_overlay(&mut self, o: Overlay) {
+        self.overlay = Some(o);
+        self.shown = Some(o);
+        if o == Overlay::Rename {
+            self.model.rename_text = values::TEXT_VALUE.to_string();
+        }
+        if o == Overlay::List {
+            self.list_scroll = 0.0;
+        }
+        self.motion.aim(o.channel(), 1.0);
         self.redraw = true;
+        self.sync_fields();
+    }
+
+    fn close_overlay(&mut self) {
+        if let Some(o) = self.overlay.take() {
+            self.motion.aim(o.channel(), 0.0);
+            self.redraw = true;
+            self.sync_fields();
+        }
     }
 
     /// The system's Back: closes what is open. False when nothing is.
     pub fn back(&mut self) -> bool {
-        false
-    }
-
-    pub fn text_changed(&mut self, _f: Field, _text: &str) {}
-
-    pub fn text_done(&mut self, _f: Field) {}
-
-    /// One display frame, stamped `frame_ns`: steps the motion by the display's own time. Says
-    /// whether another frame is wanted.
-    pub fn step_frame(&mut self, frame_ns: i64) -> bool {
-        let dt = self.clock.dt_from_frame_time(frame_ns);
-        self.motion.step(dt);
-        self.draw_wanted = self.redraw || self.motion.moving();
-        self.redraw = false;
-        self.needs_frame()
-    }
-
-    /// Something moves, or an input asked for a picture.
-    pub fn needs_frame(&self) -> bool {
-        self.redraw || self.motion.moving()
-    }
-
-    /// The frame just stepped has a picture to draw (and says so once).
-    pub fn take_draw(&mut self) -> bool {
-        std::mem::take(&mut self.draw_wanted)
-    }
-
-    pub fn draw(&mut self, gl: &Gl, r: &mut Renderer, batch: &mut Batch) {
-        let theme = self.theme();
-        let pal = theme.palette();
-        self.motion.set_theme(&theme);
-        self.motion.begin_frame(self.tab.index() as u64 + 1, 0.0);
-        batch.clear();
-        r.begin_frame();
-        holo_glass_draw::batch::set_square(pal.square);
-        let (w, h, d) = (self.screen.w, self.screen.h, self.screen.d);
-        batch.rect(Rect::new(0.0, 0.0, w, h), Rgba::hex(pal.bg), 0.0);
-        sample_page(batch, w, h, d);
-        {
-            let mut ui = Ui { gl, r: &mut *r, batch: &mut *batch, theme, screen: self.screen, motion: &mut self.motion };
-            let items: Vec<TabItem> = Tab::ALL.iter().map(|t| TabItem { label: t.label(), icon: t.icon() }).collect();
-            draw_tab_bar(&mut ui, &TabBar { items: &items, chosen: self.tab.index() }, &tab_bar_layout(items.len(), &self.screen));
+        if self.overlay.is_some() {
+            self.close_overlay();
+            true
+        } else if self.model.search_open {
+            self.close_search();
+            true
+        } else {
+            false
         }
-        r.draw(gl, batch, (w as i32, h as i32));
+    }
+
+    // ---- search ----
+
+    fn open_search(&mut self) {
+        self.model.search_open = true;
+        self.search_focus = true;
+        self.search_wait = true;
+        self.motion.aim(Channel::Search, 1.0);
+        self.relayout();
+        self.sync_fields();
+    }
+
+    fn close_search(&mut self) {
+        self.model.search_open = false;
+        self.search_focus = false;
+        self.search_wait = false;
+        self.motion.aim(Channel::Search, 0.0);
+        self.relayout();
+        self.sync_fields();
+    }
+
+    /// Where the phone's search line goes: the field between its Back mark and its cross.
+    fn search_line(&self) -> Rect {
+        let l = search_layout(&self.screen, !self.model.search_text.is_empty(), 0.0);
+        let d = self.screen.d;
+        let right = l.clear.map_or(l.field.x + l.field.w - gp::TEXT_FIELD_PAD_DP * d, |c| c.x);
+        let x = l.field.x + 44.0 * d;
+        Rect::new(x, l.field.y, (right - x).max(8.0 * d), l.field.h)
+    }
+
+    fn inks(&self) -> (u32, u32) {
+        let pal = self.theme().palette();
+        (pal.text & 0xFFFFFF, pal.sub & 0xFFFFFF)
+    }
+
+    /// Tells the phone's typing lines where the app's fields are, when that changed.
+    fn sync_fields(&mut self) {
+        let (text_ink, hint_ink) = self.inks();
+        // The dialog's field.
+        let want = (self.overlay == Some(Overlay::Rename)).then(|| match self.overlay_lay(Overlay::Rename) {
+            Lay::Text(t) => t.field,
+            _ => Rect::default(),
+        });
+        match (want, self.dialog_sent) {
+            (Some(f), None) => {
+                self.dialog_sent = Some(round4(f));
+                let text = self.model.rename_text.clone();
+                self.pending.push_back(FieldRequest { field: Field::Dialog, show: true, focus: true, reset: true, rect: f, text, hint: values::TEXT_HINT.to_string(), text_ink, hint_ink });
+            }
+            (Some(f), Some(old)) if round4(f) != old => {
+                self.dialog_sent = Some(round4(f));
+                let text = self.model.rename_text.clone();
+                self.pending.push_back(FieldRequest { field: Field::Dialog, show: true, focus: false, reset: false, rect: f, text, hint: values::TEXT_HINT.to_string(), text_ink, hint_ink });
+            }
+            (None, Some(_)) => {
+                self.dialog_sent = None;
+                self.pending.push_back(FieldRequest { field: Field::Dialog, show: false, focus: false, reset: false, rect: Rect::default(), text: String::new(), hint: String::new(), text_ink, hint_ink });
+            }
+            _ => {}
+        }
+        // The search line: not before the field has grown out of its button.
+        let grown = !self.theme().modern() || self.motion.reduced || self.motion.form(Channel::Search) >= 0.98;
+        let want = (self.model.search_open && grown).then(|| self.search_line());
+        match (want, self.search_sent) {
+            (Some(f), None) => {
+                self.search_sent = Some(round4(f));
+                self.search_wait = false;
+                self.search_refocus = false;
+                self.pending.push_back(self.search_request(f, true));
+            }
+            (Some(f), Some(old)) if round4(f) != old || self.search_refocus => {
+                let focus = self.search_refocus;
+                self.search_sent = Some(round4(f));
+                self.search_refocus = false;
+                self.pending.push_back(self.search_request(f, focus));
+            }
+            (None, Some(_)) if !self.model.search_open => {
+                self.search_sent = None;
+                self.pending.push_back(FieldRequest { field: Field::Search, show: false, focus: false, reset: false, rect: Rect::default(), text: String::new(), hint: String::new(), text_ink, hint_ink });
+            }
+            _ => {}
+        }
+    }
+
+    fn search_request(&self, rect: Rect, focus: bool) -> FieldRequest {
+        let (text_ink, hint_ink) = self.inks();
+        FieldRequest { field: Field::Search, show: true, focus, reset: false, rect, text: self.model.search_text.clone(), hint: values::SEARCH_HINT.to_string(), text_ink, hint_ink }
+    }
+
+    /// What the phone's keyboard typed into a field.
+    pub fn text_changed(&mut self, f: Field, text: &str) {
+        match f {
+            Field::Search => {
+                let had = !self.model.search_text.is_empty();
+                self.model.search_text = text.to_string();
+                if had != !text.is_empty() {
+                    self.relayout();
+                    self.sync_fields();
+                }
+            }
+            Field::Dialog => self.model.rename_text = text.to_string(),
+        }
+        self.hits_stale = true;
+        self.redraw = true;
+    }
+
+    /// The keyboard's Done: the dialog's OK, or the search's Search (the keyboard goes, the field stays).
+    pub fn text_done(&mut self, f: Field) {
+        match f {
+            Field::Dialog => {
+                if self.overlay == Some(Overlay::Rename) {
+                    self.activate(Target::Text(TextHit::Go));
+                }
+            }
+            Field::Search => {
+                if self.model.search_open {
+                    self.search_focus = false;
+                    let r = self.search_line();
+                    let req = self.search_request(r, false);
+                    self.pending.push_back(req);
+                    self.redraw = true;
+                }
+            }
+        }
+    }
+
+    pub fn take_field_request(&mut self) -> Option<FieldRequest> {
+        self.pending.pop_front()
     }
 
     /// The page's lightness when it changed since the host was last told: the phone's bar icons
@@ -221,65 +590,450 @@ impl DemoApp {
         })
     }
 
-    pub fn take_field_request(&mut self) -> Option<FieldRequest> {
-        None
+    // ---- touch ----
+
+    fn target_at(&mut self, x: f32, y: f32) -> Target {
+        let d = self.screen.d;
+        if let Some(o) = self.overlay {
+            let lay = self.overlay_lay(o);
+            if route(Some(lay.shape()), x, y) == Route::Close {
+                return Target::OutsideClose;
+            }
+            return match &lay {
+                Lay::Sheet(l) => l.hit(x, y).map_or(Target::Nothing, Target::Sheet),
+                Lay::Alert(l) => l.hit(x, y).map_or(Target::Nothing, Target::Alert),
+                Lay::Text(l) => text_entry_hit(l, x, y).map_or(Target::Nothing, Target::Text),
+                Lay::List(l) => l.hit(x, y, self.list_scroll).map_or(Target::Nothing, Target::List),
+                Lay::Menu(l) => l.hit(x, y).map_or(Target::Nothing, Target::Menu),
+            };
+        }
+        if in_gesture_strip(x, self.screen.w, self.gesture, d) {
+            return Target::Nothing;
+        }
+        if self.toast.is_some() {
+            let (pill, action) = self.toast_geo.unwrap_or_else(|| self.toast_rects(self.toast.map_or(false, |t| t.0), None));
+            if let Some(h) = toast_hit(&pill, action, x, y) {
+                return Target::Toast(h);
+            }
+        }
+        if self.model.tab == Tab::Fields {
+            let l = search_layout(&self.screen, !self.model.search_text.is_empty(), 0.0);
+            if let Some(h) = l.hit(self.model.search_open, x, y) {
+                return if h == SearchHit::Button { Target::Page(Control::SearchButton) } else { Target::Search(h) };
+            }
+        }
+        let bar = tab_bar_layout(Tab::ALL.len(), &self.screen);
+        if let Some(i) = bar.hit(x, y, d) {
+            return Target::Tab(i);
+        }
+        // The page: only what shows between the header and the tab bar.
+        let (top, bottom) = (content_top(&self.screen) - 8.0 * d, bar.top());
+        if y >= top && y < bottom {
+            self.ensure_hits();
+            if let Some((c, _)) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)) {
+                return Target::Page(*c);
+            }
+        }
+        Target::Nothing
+    }
+
+    /// Where the message and its action go (the words measured, when the drawing did it).
+    fn toast_rects(&self, action: bool, measured: Option<(f32, f32)>) -> (Rect, Option<Rect>) {
+        let d = self.screen.d;
+        let spec = samples::toast_spec(action);
+        let (tw, aw) = measured.unwrap_or((values::TOAST_TEXT.chars().count() as f32 * 7.0 * d, values::TOAST_ACTION.chars().count() as f32 * 7.0 * d));
+        toast_layout(&spec, &self.screen, Some(tab_bar_layout(Tab::ALL.len(), &self.screen).top()), tw, aw)
+    }
+
+    pub fn touch(&mut self, kind: TouchKind, x: f32, y: f32) {
+        let d = self.screen.d;
+        match kind {
+            TouchKind::Down => {
+                let target = self.target_at(x, y);
+                self.touch = Touch { target, down: (x, y), last_y: y, drag: Drag::None, down_now: true };
+                if let Target::Page(c) = target {
+                    if c == Control::Slider {
+                        self.set_slider(x);
+                        self.touch.drag = Drag::Slider;
+                    }
+                    if c.is_glass() {
+                        self.press_at = (x, y);
+                        self.motion.press(true, true);
+                    }
+                }
+                self.motion.set_touch(Some((x, y)));
+                self.redraw = true;
+            }
+            TouchKind::Move => {
+                if !self.touch.down_now {
+                    return;
+                }
+                match self.touch.drag {
+                    Drag::Slider => self.set_slider(x),
+                    Drag::None => {
+                        let (dx, dy) = (x - self.touch.down.0, y - self.touch.down.1);
+                        if dx.hypot(dy) > SLOP_DP * d {
+                            self.motion.press(false, false);
+                            self.motion.set_touch(None);
+                            self.touch.drag = match (self.overlay, self.touch.target) {
+                                (None, Target::Tab(_) | Target::Toast(_) | Target::Search(_)) => Drag::None,
+                                (None, _) => Drag::Page,
+                                (Some(Overlay::List), Target::List(_)) => Drag::List,
+                                _ => Drag::None,
+                            };
+                            self.touch.last_y = self.touch.down.1;
+                        }
+                    }
+                    _ => {}
+                }
+                match self.touch.drag {
+                    Drag::Page => {
+                        let dy = y - self.touch.last_y;
+                        let i = self.model.tab.index();
+                        self.scroll[i] = self.scroll[i] - dy;
+                        self.hits_stale = true;
+                        self.ensure_hits();
+                        self.clamp_scroll();
+                        self.redraw = true;
+                    }
+                    Drag::List => {
+                        let dy = y - self.touch.last_y;
+                        let max = match self.overlay_lay(Overlay::List) {
+                            Lay::List(l) => l.max_scroll,
+                            _ => 0.0,
+                        };
+                        self.list_scroll = (self.list_scroll - dy).clamp(0.0, max);
+                        self.redraw = true;
+                    }
+                    _ => {}
+                }
+                self.touch.last_y = y;
+            }
+            TouchKind::Up => {
+                if !self.touch.down_now {
+                    return;
+                }
+                self.touch.down_now = false;
+                self.motion.press(false, false);
+                self.motion.set_touch(None);
+                self.redraw = true;
+                if self.touch.drag == Drag::None {
+                    let now = self.target_at(x, y);
+                    if now == self.touch.target {
+                        self.activate(now);
+                    }
+                }
+                self.touch.drag = Drag::None;
+            }
+            TouchKind::Cancel => {
+                self.touch.down_now = false;
+                self.touch.drag = Drag::None;
+                self.motion.press(false, false);
+                self.motion.set_touch(None);
+                self.redraw = true;
+            }
+        }
+    }
+
+    fn set_slider(&mut self, x: f32) {
+        if let Some((_, r)) = self.hits.iter().find(|(c, _)| *c == Control::Slider) {
+            self.model.slider = holo_glass::controls::slider_value_at(*r, x, false);
+            self.redraw = true;
+        }
+    }
+
+    fn select_tab(&mut self, i: usize) {
+        if self.model.search_open && Tab::ALL[i] != Tab::Fields {
+            self.close_search();
+            self.motion.place(Channel::Search, 0.0);
+        }
+        self.model.tab = Tab::ALL[i];
+        self.motion.aim(Channel::TabX, i as f32);
+        self.relayout();
+    }
+
+    fn show_toast(&mut self, action: bool) {
+        self.toast = Some((action, 0.0));
+        self.toast_shown = Some(action);
+        self.motion.aim(Channel::Toast, 1.0);
+        self.redraw = true;
+    }
+
+    fn activate(&mut self, t: Target) {
+        match t {
+            Target::Nothing | Target::Sheet(SheetHit::Inside) | Target::Alert(AlertHit::Inside) | Target::Text(TextHit::Inside) | Target::List(ListHit::Empty) | Target::Menu(MenuHit::Inside) => {}
+            Target::Tab(i) => self.select_tab(i),
+            Target::Page(c) => self.page_action(c),
+            Target::Search(h) => match h {
+                SearchHit::Cancel => self.close_search(),
+                SearchHit::Clear => {
+                    self.model.search_text.clear();
+                    self.relayout();
+                    self.search_focus = true;
+                    self.search_refocus = true;
+                    self.sync_fields();
+                    // The phone's line is emptied by a request with the new (empty) text.
+                    let r = self.search_line();
+                    let req = self.search_request(r, true);
+                    self.pending.push_back(req);
+                }
+                SearchHit::Field => {
+                    self.search_focus = true;
+                    self.search_refocus = true;
+                    self.sync_fields();
+                }
+                SearchHit::Button => self.open_search(),
+            },
+            Target::Toast(_) => {
+                self.toast = None;
+                self.motion.aim(Channel::Toast, 0.0);
+                self.redraw = true;
+            }
+            Target::OutsideClose => self.close_overlay(),
+            Target::Sheet(SheetHit::Row(i)) => {
+                self.model.sheet_choice = i;
+                self.model.result = format!("Sorted by: {}", values::SHEET_ROWS[i]);
+                self.relayout();
+                self.close_overlay();
+            }
+            Target::Sheet(SheetHit::Cancel) => self.close_overlay(),
+            Target::Alert(AlertHit::Cancel) => self.close_overlay(),
+            Target::Alert(AlertHit::Go) => {
+                self.model.result = if self.overlay == Some(Overlay::Notice) { "Saved: your change is kept.".to_string() } else { "Three items removed (made up).".to_string() };
+                self.relayout();
+                self.close_overlay();
+            }
+            Target::Text(TextHit::Cancel) => self.close_overlay(),
+            Target::Text(TextHit::Go) => {
+                self.model.result = format!("Renamed to: {}", self.model.rename_text);
+                self.relayout();
+                self.close_overlay();
+            }
+            Target::Text(TextHit::Field) => {
+                let rect = match self.overlay_lay(Overlay::Rename) {
+                    Lay::Text(t) => t.field,
+                    _ => Rect::default(),
+                };
+                self.pending.push_back(FieldRequest {
+                    field: Field::Dialog,
+                    show: true,
+                    focus: true,
+                    reset: false,
+                    rect,
+                    text: self.model.rename_text.clone(),
+                    hint: values::TEXT_HINT.to_string(),
+                    text_ink: self.inks().0,
+                    hint_ink: self.inks().1,
+                });
+            }
+            Target::List(ListHit::Row(i)) => {
+                self.model.list_current = i;
+                self.model.result = format!("{} {} chosen.", values::LIST_NAME, i + 1);
+                self.relayout();
+                self.close_overlay();
+            }
+            Target::List(ListHit::Close) => self.close_overlay(),
+            Target::Menu(MenuHit::Item(i)) => {
+                self.model.result = format!("Picked: {}", values::MENU_LABELS[i]);
+                self.relayout();
+                self.close_overlay();
+            }
+        }
+    }
+
+    fn page_action(&mut self, c: Control) {
+        let m = &mut self.model;
+        match c {
+            Control::Look(i) => {
+                m.look = if i == 0 { Look::Modern } else { Look::Classic };
+                self.retheme();
+            }
+            Control::Theme(i) => {
+                m.mode = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark][i.min(2)];
+                self.retheme();
+            }
+            Control::Frosted => {
+                m.frosted = !m.frosted;
+                self.retheme();
+            }
+            Control::ReduceMotion => {
+                m.reduce_motion = !m.reduce_motion;
+                self.reduce_touched = true;
+                self.retheme();
+            }
+            Control::PlainButton(_) | Control::Capsule(_) | Control::Slider => {}
+            Control::Switch(i) => m.switches[i.min(3)] = !m.switches[i.min(3)],
+            Control::Row(i) => match i {
+                1 => m.size = (m.size + 1) % SIZES.len(),
+                2 => m.hints = !m.hints,
+                3 => m.offline = !m.offline,
+                4 => m.compact = !m.compact,
+                _ => {}
+            },
+            Control::OpenList => self.open_overlay(Overlay::List),
+            Control::OpenSheet => self.open_overlay(Overlay::Sheet),
+            Control::OpenAlert => self.open_overlay(Overlay::Alert),
+            Control::OneButtonAlert => self.open_overlay(Overlay::Notice),
+            Control::Rename => self.open_overlay(Overlay::Rename),
+            Control::MenuButton => self.open_overlay(Overlay::Menu),
+            Control::SearchButton => self.open_search(),
+            Control::Segment(i) => m.range = i,
+            Control::Chip(i) => m.chip = i,
+            Control::ShowMessage => self.show_toast(false),
+            Control::ShowMessageAction => self.show_toast(true),
+            Control::StartSpinner => m.spinner = true,
+            Control::StopSpinner => m.spinner = false,
+        }
+        self.relayout();
+        let _ = LOOK_WORDS;
+    }
+
+    // ---- frames ----
+
+    /// One display frame, stamped `frame_ns`: steps the motion by the display's own time. Says
+    /// whether another frame is wanted.
+    pub fn step_frame(&mut self, frame_ns: i64) -> bool {
+        let dt = self.clock.dt_from_frame_time(frame_ns);
+        self.motion.step(dt);
+        if self.model.spinner {
+            self.phase += dt;
+        }
+        if let Some((action, age)) = self.toast {
+            let age = age + dt;
+            if age >= TOAST_SECONDS {
+                self.toast = None;
+                self.motion.aim(Channel::Toast, 0.0);
+            } else {
+                self.toast = Some((action, age));
+            }
+        }
+        if self.toast.is_none() && self.toast_shown.is_some() && self.motion.goal(Channel::Toast) == 0.0 && self.motion.form(Channel::Toast) <= 0.003 {
+            self.toast_shown = None;
+            self.toast_geo = None;
+            self.redraw = true;
+        }
+        if let Some(o) = self.shown {
+            let ch = o.channel();
+            if self.overlay.is_none() && self.motion.goal(ch) == 0.0 && self.motion.form(ch) <= 0.003 {
+                self.shown = None;
+                self.redraw = true;
+            }
+        }
+        if self.search_wait {
+            self.sync_fields();
+        }
+        self.draw_wanted = self.redraw || self.motion.moving();
+        self.redraw = false;
+        self.needs_frame()
+    }
+
+    /// Something moves (a spring, a spinner, a message waiting to go), or an input asked for a picture.
+    pub fn needs_frame(&self) -> bool {
+        self.redraw || self.motion.moving() || self.toast.is_some()
+    }
+
+    /// The frame just stepped has a picture to draw (and says so once).
+    pub fn take_draw(&mut self) -> bool {
+        std::mem::take(&mut self.draw_wanted)
+    }
+
+    // ---- drawing ----
+
+    pub fn draw(&mut self, gl: &Gl, r: &mut Renderer, batch: &mut Batch) {
+        let theme = self.theme();
+        let pal = theme.palette();
+        let d = self.screen.d;
+        let tab = self.model.tab;
+        let scroll = self.scroll[tab.index()];
+        self.motion.set_theme(&theme);
+        self.motion.begin_frame(tab.index() as u64 + 1, scroll);
+        batch.clear();
+        r.begin_frame();
+        holo_glass_draw::batch::set_square(pal.square);
+        r.press = self.motion.glass_press(self.press_at, self.touch.down_now, d);
+        let (w, h) = (self.screen.w, self.screen.h);
+        batch.rect(Rect::new(0.0, 0.0, w, h), Rgba::hex(pal.bg), 0.0);
+        let screen = self.screen;
+        let native = self.native_text;
+        let top = content_top(&screen) - scroll;
+        let phase = self.phase;
+        let mut toast_geo = self.toast_geo;
+        let open_lay = self.shown.map(|o| (o, self.overlay_lay(o)));
+        let (hits, bottom) = {
+            let mut ui = Ui { gl, r: &mut *r, batch: &mut *batch, theme, screen, motion: &mut self.motion };
+            let mut cx = Cx::new(Some(&mut ui), theme, screen, phase);
+            let bottom = page(&mut cx, &self.model, top);
+            let hits = std::mem::take(&mut cx.hits);
+            drop(cx);
+            // The header: its title goes once the page has come under it.
+            let head = TopBar { kind: HeaderKind::Tab, title: tab.label(), icons: &[], text: None };
+            let hl = holo_glass::bars::top_bar_layout(&head, &screen, 0.0);
+            let grow = ui.motion.form(Channel::Search);
+            if tab == Tab::Fields {
+                if scroll < 4.0 * d && grow < 0.05 {
+                    draw_top_bar(&mut ui, &head, &hl);
+                }
+                let sl = search_layout(&screen, !self.model.search_text.is_empty(), 0.0);
+                let (text, hint) = if native { ("", "") } else { (self.model.search_text.as_str(), values::SEARCH_HINT) };
+                draw_search_field(&mut ui, &SearchField { text, hint, focused: self.search_focus && !native }, &sl, grow);
+            } else if scroll < 4.0 * d {
+                draw_top_bar(&mut ui, &head, &hl);
+            } else {
+                draw_top_bar_scrolled(&mut ui, &head, &hl);
+            }
+            let items: Vec<TabItem> = Tab::ALL.iter().map(|t| TabItem { label: t.bar_label(!theme.modern()), icon: t.icon() }).collect();
+            let bar = tab_bar_layout(items.len(), &screen);
+            draw_tab_bar(&mut ui, &TabBar { items: &items, chosen: tab.index() }, &bar);
+            // A message, above the tab bar.
+            if let Some(action) = self.toast_shown {
+                let spec = samples::toast_spec(action);
+                let em = holo_glass::palette::Role::Chip;
+                let tw = holo_glass::controls::label_w(&mut ui, spec.text, em);
+                let aw = holo_glass::controls::label_w(&mut ui, spec.action.unwrap_or(""), em);
+                let (pill, act) = toast_layout(&spec, &screen, Some(bar.top()), tw, aw);
+                toast_geo = Some((pill, act));
+                let form = ui.motion.form(Channel::Toast);
+                draw_toast(&mut ui, &spec, pill, act, form);
+            }
+            // What is open over everything.
+            if let Some((o, lay)) = open_lay {
+                draw_overlay(&mut ui, &self.model, self.list_scroll, native, o, lay);
+            }
+            (hits, bottom)
+        };
+        self.toast_geo = toast_geo;
+        self.hits = hits;
+        self.content_h = bottom - top;
+        self.hits_stale = false;
+        r.draw(gl, batch, (w as i32, h as i32));
+        self.clamp_scroll();
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use holo_glass::bars::tab_bar_layout;
-    use holo_glass::glass_parts::bar_item;
-
-    const PHONE: (f32, f32, f32) = (1080.0, 2520.0, 2.625);
-
-    fn app() -> DemoApp {
-        let mut a = DemoApp::new(PHONE.2);
-        a.resize(PHONE.0, PHONE.1);
-        a.set_insets(24.0 * PHONE.2, 16.0 * PHONE.2);
-        a
-    }
-
-    /// Steps 120 Hz frames until nothing is asked for, or two seconds have passed.
-    fn settle(a: &mut DemoApp, t: &mut i64) -> bool {
-        for _ in 0..240 {
-            *t += 8_333_333;
-            if !a.step_frame(*t) {
-                return true;
-            }
+/// The open piece: the dim and the piece itself, as far open as its channel says.
+fn draw_overlay(ui: &mut Ui, model: &Model, list_scroll: f32, native: bool, o: Overlay, lay: Lay) {
+    let form = ui.motion.form(o.channel());
+    match lay {
+        Lay::Sheet(l) => draw_sheet(ui, &sheet_spec(model.sheet_choice), &l, form),
+        Lay::Alert(l) => draw_alert(ui, &alert_spec(o), &l, form),
+        Lay::Text(l) => {
+            let (text, hint) = if native { ("", "") } else { (model.rename_text.as_str(), values::TEXT_HINT) };
+            draw_text_entry(ui, &text_spec(text, hint), &l, form);
         }
-        false
-    }
-
-    #[test]
-    fn a_new_app_needs_one_frame_then_rests() {
-        let mut a = app();
-        assert!(a.needs_frame(), "a new app must ask for its first frame");
-        let mut t = 1_000_000_000i64;
-        assert!(settle(&mut a, &mut t), "still asking for frames after two seconds");
-        assert!(!a.needs_frame());
-    }
-
-    #[test]
-    fn tapping_a_tab_moves_the_mark_and_frames_stop_after() {
-        let mut a = app();
-        let mut t = 1_000_000_000i64;
-        assert!(settle(&mut a, &mut t));
-        let bar = tab_bar_layout(Tab::ALL.len(), &a.screen());
-        let cell = bar_item(bar.bar, 3, Tab::ALL.len(), PHONE.2);
-        let (x, y) = (cell.x + cell.w * 0.5, cell.y + cell.h * 0.5);
-        a.touch(TouchKind::Down, x, y);
-        a.touch(TouchKind::Up, x, y);
-        assert!(a.needs_frame(), "a tap on a tab must ask for frames");
-        assert!(settle(&mut a, &mut t), "the mark never came to rest");
-        assert_eq!(a.tab(), Tab::ALL[3]);
-        assert!(!a.needs_frame());
-    }
-
-    #[test]
-    fn back_with_nothing_open_is_not_used() {
-        let mut a = app();
-        assert!(!a.back());
+        Lay::List(l) => {
+            let words = samples::ListWords::new();
+            let cur = model.list_current;
+            let line = |i: usize| {
+                let mut x = words.line(i);
+                x.current = i == cur;
+                x
+            };
+            let list = List { title: values::LIST_TITLE, count: values::LIST_COUNT, rows: values::LIST_ROWS, line: &line, scroll: list_scroll.clamp(0.0, l.max_scroll) };
+            draw_list(ui, &list, &l, ListPlace::Sheet, form);
+        }
+        Lay::Menu(l) => {
+            let items = samples::menu_items();
+            draw_menu(ui, &Menu { items: &items }, &l, form);
+        }
     }
 }

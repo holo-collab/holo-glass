@@ -6,3 +6,7 @@ pub mod app;
 pub mod screens;
 #[cfg(target_os = "android")]
 mod jni_host;
+#[cfg(test)]
+mod shots;
+#[cfg(test)]
+mod tests;
