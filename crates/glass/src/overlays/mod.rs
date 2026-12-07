@@ -21,7 +21,7 @@ mod draw_tests;
 pub const SHEET_ROW_DP: f32 = 60.0;
 /// What a phone whose gesture area is taller than this lifts its sheet clear of (Holo Manga's
 /// download sheet), in dp.
-const SHEET_LIFT_ABOVE_DP: f32 = 32.0;
+pub(crate) const SHEET_LIFT_ABOVE_DP: f32 = 32.0;
 /// The gap kept between the keyboard (or the status bar) and the text dialog, in dp.
 pub const TEXT_DIALOG_GAP_DP: f32 = 8.0;
 /// The gap between a menu and the button it hangs from, and from the limits, in dp.

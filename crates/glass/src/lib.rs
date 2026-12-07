@@ -28,3 +28,5 @@ mod drawing_tests;
 mod board_tests;
 #[cfg(any(feature = "samples", test))]
 pub mod samples;
+#[cfg(test)]
+mod measure_tests;

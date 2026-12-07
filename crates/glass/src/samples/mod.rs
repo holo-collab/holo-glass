@@ -58,6 +58,11 @@ pub(crate) fn column(s: &SampleSetup) -> (f32, f32, f32) {
     (values::SIDE_DP * d, s.screen.top_ins + values::HEADER_DP * d, s.screen.w - values::SIDE_DP * d)
 }
 
+/// The words of a sample: the made-up ones, or `values::LONG` in their place.
+fn pick(words: Words, text: &'static str) -> &'static str {
+    if words == Words::Long { values::LONG } else { text }
+}
+
 fn words(text: &str, d: f32) -> f32 {
     text.chars().count() as f32 * values::LETTER_DP * d
 }
@@ -91,6 +96,14 @@ pub fn button_parts(s: &SampleSetup) -> Vec<Rect> {
 
 /// `button_parts` with the words' widths from `measure` (pixels).
 pub fn button_parts_with(s: &SampleSetup, measure: Measure) -> Vec<Rect> {
+    button_parts_for(s, measure, Words::Normal)
+}
+
+fn button_specs(words: Words) -> [(&'static str, crate::controls::ButtonKind, bool, crate::controls::ButtonSize); 4] {
+    BUTTON_SPECS.map(|(l, k, d, z)| (pick(words, l), k, d, z))
+}
+
+fn button_parts_for(s: &SampleSetup, measure: Measure, words: Words) -> Vec<Rect> {
     use crate::controls::{Button, ButtonKind, button_rect, capsule, round_button, text_capsule};
     use crate::palette::Role;
     type Make<'a> = Box<dyn Fn(f32, f32) -> Rect + 'a>;
@@ -99,12 +112,12 @@ pub fn button_parts_with(s: &SampleSetup, measure: Measure) -> Vec<Rect> {
     let gap = values::STACK_GAP_DP * d;
     let theme = s.theme;
     let mut makers: Vec<Make> = Vec::new();
-    for (label, kind, danger, size) in BUTTON_SPECS {
+    for (label, kind, danger, size) in button_specs(words) {
         let role = if kind == ButtonKind::Primary { Role::PrimaryButton } else { Role::Button };
         let w = measure(label, role);
         makers.push(Box::new(move |r, cy| button_rect(&Button { label, kind, danger, size }, r, cy, w, &theme, d)));
     }
-    let tw = measure(values::BUTTON_TEXT_CAPSULE, Role::Button);
+    let tw = measure(pick(words, values::BUTTON_TEXT_CAPSULE), Role::Button);
     makers.push(Box::new(move |r, cy| capsule(r, cy, values::CAPSULE_BUTTONS, d).rect));
     makers.push(Box::new(move |r, cy| round_button(r - 44.0 * d, cy, d)));
     makers.push(Box::new(move |r, cy| text_capsule(r, cy, tw, d)));
@@ -163,11 +176,15 @@ pub fn chips_parts(s: &SampleSetup) -> crate::controls::ChipRow {
 
 /// `chips_parts` with the chips' words measured by `measure` (pixels).
 pub fn chips_parts_with(s: &SampleSetup, measure: Measure) -> crate::controls::ChipRow {
+    chips_parts_for(s, measure, Words::Normal)
+}
+
+fn chips_parts_for(s: &SampleSetup, measure: Measure, words: Words) -> crate::controls::ChipRow {
     let d = s.screen.d;
     // Holo Manga's chip row runs to the page's edge (its first chip is the margin in), and fades there.
     let (left, top, _) = column(s);
     let right = s.screen.w;
-    let ws: Vec<f32> = values::CHIPS.iter().map(|c| measure(c, crate::palette::Role::Chip)).collect();
+    let ws: Vec<f32> = values::CHIPS.iter().map(|c| measure(pick(words, c), crate::palette::Role::Chip)).collect();
     crate::controls::chip_row(left, top, right, &ws, values::CHIPS_SCROLL_DP * d, d)
 }
 
@@ -204,13 +221,17 @@ fn slider_frame(s: &SampleSetup) -> (Rect, f32) {
 
 /// The sample card's rows.
 pub fn rows_spec() -> [crate::lists::Row<'static>; 5] {
+    rows_spec_for(Words::Normal)
+}
+
+fn rows_spec_for(words: Words) -> [crate::lists::Row<'static>; 5] {
     use crate::icons::{Icon, LineIcon};
     use crate::lists::{End, Lead, Row};
-    let t = values::ROWS_TITLES;
-    let ds = values::ROWS_DESCS;
+    let t = values::ROWS_TITLES.map(|t| pick(words, t));
+    let ds = values::ROWS_DESCS.map(|t| if t.is_empty() { t } else { pick(words, t) });
     [
         Row { title: t[0], desc: ds[0], lead: Lead::Icon(Icon::Line(LineIcon::Palette)), end: End::None },
-        Row { title: t[1], desc: ds[1], lead: Lead::None, end: End::Value(values::ROWS_VALUE) },
+        Row { title: t[1], desc: ds[1], lead: Lead::None, end: End::Value(pick(words, values::ROWS_VALUE)) },
         Row { title: t[2], desc: ds[2], lead: Lead::None, end: End::Switch(true) },
         Row { title: t[3], desc: ds[3], lead: Lead::None, end: End::Switch(false) },
         Row { title: t[4], desc: ds[4], lead: Lead::None, end: End::Tick(true) },
@@ -225,15 +246,18 @@ pub fn rows_parts(s: &SampleSetup) -> crate::lists::CardLayout {
 
 /// The sample card laid out from description lines and button words the drawing measured.
 pub fn rows_parts_with(s: &SampleSetup, desc_lines: &[usize], end_ws: &[f32]) -> crate::lists::CardLayout {
-    use crate::lists::{card_layout, Card};
+    let rows = rows_spec();
+    let card = crate::lists::Card { label: Some(values::ROWS_LABEL), rows: &rows, note: Some(values::ROWS_NOTE) };
+    rows_layout_of(s, &card, desc_lines, end_ws)
+}
+
+fn rows_layout_of(s: &SampleSetup, card: &crate::lists::Card, desc_lines: &[usize], end_ws: &[f32]) -> crate::lists::CardLayout {
     let d = s.screen.d;
     let (_, mut top, _) = column(s);
     if s.screen.w > s.screen.h {
         top = s.screen.top_ins - crate::glass_parts::LABEL_TOP_DP * d;
     }
-    let rows = rows_spec();
-    let card = Card { label: Some(values::ROWS_LABEL), rows: &rows, note: Some(values::ROWS_NOTE) };
-    card_layout(&card, 0.0, top, s.screen.w, desc_lines, end_ws, d)
+    crate::lists::card_layout(card, 0.0, top, s.screen.w, desc_lines, end_ws, d)
 }
 
 fn rows_frame(s: &SampleSetup) -> (Rect, f32) {
@@ -243,17 +267,22 @@ fn rows_frame(s: &SampleSetup) -> (Rect, f32) {
 /// The words of the sample list's lines.
 pub struct ListWords {
     names: Vec<String>,
+    long: bool,
 }
 
 impl ListWords {
     pub fn new() -> ListWords {
-        ListWords { names: (1..=values::LIST_ROWS).map(|i| format!("{} {i}", values::LIST_NAME)).collect() }
+        ListWords::new_for(Words::Normal)
+    }
+
+    fn new_for(words: Words) -> ListWords {
+        ListWords { names: (1..=values::LIST_ROWS).map(|i| format!("{} {i}", values::LIST_NAME)).collect(), long: words == Words::Long }
     }
 
     pub fn line(&self, i: usize) -> crate::lists::ListLine<'_> {
         let heading = values::LIST_HEADINGS.iter().position(|&h| h == i);
         crate::lists::ListLine {
-            name: heading.map_or(self.names[i].as_str(), |h| values::LIST_HEADING_NAMES[h]),
+            name: if self.long { values::LONG } else { heading.map_or(self.names[i].as_str(), |h| values::LIST_HEADING_NAMES[h]) },
             sub: "",
             current: i == values::LIST_CURRENT,
             dim: false,
@@ -506,15 +535,13 @@ pub struct Drawn {
     pub highlight_row: Option<Rect>,
 }
 
-/// The busy sample picture, then the piece over it at rest. (Pieces not drawn yet are their
-/// frame as a plain glass panel.) A press or a held finger is the caller's: it sets
-/// `ui.motion.set_touch` and `ui.r.press` before calling. Words are not yet replaced by
-/// `values::LONG` for the controls (their boxes size from their words).
-pub fn draw(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32, _words: Words) -> Drawn {
+/// The busy sample picture, then the piece over it at rest. A press or a held finger is the
+/// caller's: it sets `ui.motion.set_touch` and `ui.r.press` before calling.
+pub fn draw(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32, words: Words) -> Drawn {
     let theme = ui.theme;
     ui.motion.set_theme(&theme);
     draw_backdrop(ui, kind);
-    draw_piece_at(ui, kind, scroll_frac)
+    draw_piece_words(ui, kind, scroll_frac, words)
 }
 
 /// How open an overlay sample is: as far as its channel has been aimed, or fully open at rest when
@@ -530,38 +557,61 @@ pub fn draw_piece(ui: &mut crate::ui::Ui, kind: Kind) -> Drawn {
 
 /// The piece alone, with the list scrolled by `scroll_frac` of its way.
 pub fn draw_piece_at(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32) -> Drawn {
+    draw_piece_words(ui, kind, scroll_frac, Words::Normal)
+}
+
+/// `draw_piece_at` with the words the caller chooses. With `Words::Long` the frame is the piece's
+/// own box as laid out from those words (a button or chip grows with its words).
+pub fn draw_piece_words(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32, words: Words) -> Drawn {
     let s = SampleSetup { theme: ui.theme, screen: ui.screen };
-    let (frame, radius) = frame(kind, &s);
+    let (mut frame, radius) = frame(kind, &s);
     let mut info: (Option<Rect>, Option<f32>, Option<f32>, Option<Rect>) = (None, None, None, None);
     match kind {
-        Kind::Button => draw_buttons(ui, &s),
+        Kind::Button => {
+            let parts = draw_buttons(ui, &s, words);
+            if words == Words::Long {
+                frame = union(&parts);
+            }
+        }
         Kind::Switch => draw_switches(ui, &s),
         Kind::Chips => {
-            let row = chips_parts_with(&s, &mut |t, role| crate::controls::label_w(ui, t, role));
-            crate::controls::draw_chips(ui, &row, &values::CHIPS, values::CHIP_CHOSEN);
+            let row = chips_parts_for(&s, &mut |t, role| crate::controls::label_w(ui, t, role), words);
+            let chips = values::CHIPS.map(|c| pick(words, c));
+            crate::controls::draw_chips(ui, &row, &chips, values::CHIP_CHOSEN);
+            if words == Words::Long {
+                let (left, _, _) = column(&s);
+                frame = Rect::new(left, row.rects[0].y, row.right - left, row.rects[0].h);
+            }
         }
-        Kind::Segmented => crate::controls::draw_segmented(ui, &segmented_parts(&s), &values::SEGMENTS, values::SEGMENT_ACTIVE),
+        Kind::Segmented => {
+            let segs = values::SEGMENTS.map(|c| pick(words, c));
+            crate::controls::draw_segmented(ui, &segmented_parts(&s), &segs, values::SEGMENT_ACTIVE);
+        }
         Kind::Slider => {
             let slider = crate::controls::Slider { frac: values::SLIDER_FRAC, from_right: false, held: false };
             crate::controls::draw_slider(ui, slider_parts(&s), &slider);
         }
         Kind::Rows => {
-            let rows = rows_spec();
-            let card = crate::lists::Card { label: Some(values::ROWS_LABEL), rows: &rows, note: Some(values::ROWS_NOTE) };
+            let rows = rows_spec_for(words);
+            let card = crate::lists::Card { label: Some(pick(words, values::ROWS_LABEL)), rows: &rows, note: Some(pick(words, values::ROWS_NOTE)) };
             let (theme, d) = (ui.theme, ui.d());
             let lines = crate::lists::measure_desc_lines(ui.r, &card, s.screen.w, &theme, d);
             let ends = crate::lists::end_button_widths(ui.r, &card, &theme, d);
-            let l = rows_parts_with(&s, &lines, &ends);
+            let l = rows_layout_of(&s, &card, &lines, &ends);
             info.2 = l.rows.first().map(|(_, g)| g.text_x);
             crate::lists::draw_card(ui, &card, &l);
+            frame = l.card;
         }
         Kind::List => {
-            let words = ListWords::new();
-            let line = |i: usize| words.line(i);
-            let mut list = crate::lists::List { title: values::LIST_TITLE, count: values::LIST_COUNT, rows: values::LIST_ROWS, line: &line, scroll: 0.0 };
+            let list_words = ListWords::new_for(words);
+            let line = |i: usize| list_words.line(i);
+            let title = pick(words, values::LIST_TITLE);
+            let count = pick(words, values::LIST_COUNT);
+            let mut list = crate::lists::List { title, count, rows: values::LIST_ROWS, line: &line, scroll: 0.0 };
             let l = crate::lists::list_layout(&list, crate::lists::ListPlace::Sheet, &s.screen);
             list.scroll = scroll_frac.clamp(0.0, 1.0) * l.max_scroll;
-            crate::lists::draw_list(ui, &list, &l, crate::lists::ListPlace::Sheet, 1.0);
+            let form = sample_form(ui, Channel::Sheet);
+            crate::lists::draw_list(ui, &list, &l, crate::lists::ListPlace::Sheet, form);
             let f = l.frame;
             info.0 = Some(f.list);
             let g0 = crate::glass_parts::list_row_grid(Rect::new(f.list.x, 0.0, f.list.w, l.row_h), false, false, s.screen.d);
@@ -571,30 +621,42 @@ pub fn draw_piece_at(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32) -> Dr
             info.3 = Some(crate::glass_parts::list_row_grid(cur, true, false, s.screen.d).hl);
         }
         Kind::Sheet => {
-            let (sheet, l) = (sheet_spec(), sheet_parts(&s));
+            let rows = values::SHEET_ROWS.map(|r| pick(words, r));
+            let sheet = crate::overlays::Sheet { title: pick(words, values::SHEET_TITLE), rows: &rows, chosen: Some(values::SHEET_CHOSEN), cancel: Some(pick(words, values::SHEET_CANCEL)) };
+            let l = crate::overlays::sheet_layout(&sheet, &s.screen);
             let form = sample_form(ui, Channel::Sheet);
             crate::overlays::draw_sheet(ui, &sheet, &l, form);
         }
         Kind::Alert => {
-            let (a, l) = (alert_spec(), alert_parts(&s));
+            let a = crate::overlays::Alert { title: pick(words, values::ALERT_TITLE), message: pick(words, values::ALERT_MESSAGE), cancel: Some(pick(words, values::ALERT_CANCEL)), go: pick(words, values::ALERT_GO), danger: true };
+            let l = crate::overlays::alert_layout(&a, &s.screen);
             let form = sample_form(ui, Channel::Sheet);
             crate::overlays::draw_alert(ui, &a, &l, form);
         }
         Kind::TextDialog => {
-            let (t, l) = (text_entry_spec(), text_dialog_parts(&s));
+            let t = crate::overlays::TextEntry { title: pick(words, values::TEXT_TITLE), message: pick(words, values::TEXT_MESSAGE), text: pick(words, values::TEXT_VALUE), hint: values::TEXT_HINT, error: false, cancel: pick(words, values::TEXT_CANCEL), go: pick(words, values::TEXT_GO) };
+            let l = crate::overlays::text_entry_layout(&t, &s.screen);
             let form = sample_form(ui, Channel::Sheet);
             crate::overlays::draw_text_entry(ui, &t, &l, form);
         }
         Kind::Menu => {
-            let items = menu_items();
+            let mut items = menu_items();
+            for it in &mut items {
+                it.label = pick(words, it.label);
+            }
             let l = menu_parts(&s);
             let grow = sample_form(ui, Channel::Menu);
             crate::overlays::draw_menu(ui, &crate::overlays::Menu { items: &items }, &l, grow);
         }
         Kind::TopBar => {
-            let text_w = crate::controls::label_w(ui, values::TOPBAR_OPENED_TEXT, crate::palette::Role::Button);
+            let text_w = crate::controls::label_w(ui, pick(words, values::TOPBAR_OPENED_TEXT), crate::palette::Role::Button);
             let parts = top_bar_parts_with(&s, text_w);
-            for (spec, h) in top_bar_specs().iter().zip(parts.iter()) {
+            let mut specs = top_bar_specs();
+            for sp in &mut specs {
+                sp.title = pick(words, sp.title);
+                sp.text = sp.text.map(|t| pick(words, t));
+            }
+            for (spec, h) in specs.iter().zip(parts.iter()) {
                 crate::bars::draw_top_bar(ui, spec, h);
             }
         }
@@ -602,21 +664,30 @@ pub fn draw_piece_at(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32) -> Dr
             if ui.motion.untouched(Channel::TabX) {
                 ui.motion.place(Channel::TabX, values::TAB_CHOSEN as f32);
             }
-            let t = crate::bars::TabBar { items: &TAB_ITEMS, chosen: values::TAB_CHOSEN };
+            let mut items = TAB_ITEMS;
+            for it in &mut items {
+                it.label = pick(words, it.label);
+            }
+            let t = crate::bars::TabBar { items: &items, chosen: values::TAB_CHOSEN };
             crate::bars::draw_tab_bar(ui, &t, &tab_bar_parts(&s));
         }
         Kind::SearchField => {
-            let f = crate::bars::SearchField { text: values::SEARCH_TEXT, hint: values::SEARCH_HINT, focused: true };
+            let f = crate::bars::SearchField { text: pick(words, values::SEARCH_TEXT), hint: values::SEARCH_HINT, focused: true };
             let grow = sample_form(ui, Channel::Search);
             crate::bars::draw_search_field(ui, &f, &search_parts(&s), grow);
         }
         Kind::Toast => {
-            let t = toast_spec(true);
+            let mut t = toast_spec(true);
+            t.text = pick(words, t.text);
+            t.action = t.action.map(|a| pick(words, a));
             let em = crate::palette::Role::Chip;
-            let (tw, aw) = (crate::controls::label_w(ui, values::TOAST_TEXT, em), crate::controls::label_w(ui, values::TOAST_ACTION, em));
-            let (pill, action) = toast_parts_with(&s, true, tw, aw);
+            let (tw, aw) = (crate::controls::label_w(ui, t.text, em), crate::controls::label_w(ui, t.action.unwrap_or(""), em));
+            let (pill, action) = crate::bars::toast_layout(&t, &s.screen, Some(tab_bar_parts(&s).top()), tw, aw);
             let form = sample_form(ui, Channel::Toast);
             crate::bars::draw_toast(ui, &t, pill, action, form);
+            if words == Words::Long {
+                frame = pill;
+            }
         }
         Kind::Progress => {
             let (spin, bar) = progress_parts(&s);
@@ -627,11 +698,11 @@ pub fn draw_piece_at(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32) -> Dr
     Drawn { kind, frame, radius, list: info.0, heading_x: info.1, rows_x: info.2, highlight_row: info.3 }
 }
 
-fn draw_buttons(ui: &mut crate::ui::Ui, s: &SampleSetup) {
+fn draw_buttons(ui: &mut crate::ui::Ui, s: &SampleSetup, words: Words) -> Vec<Rect> {
     use crate::controls::{capsule, draw_button, draw_capsule_icons, draw_round_button, draw_text_capsule, Button, Glyph};
     use crate::icons::{Icon, LineIcon};
-    let parts = button_parts_with(s, &mut |t, role| crate::controls::label_w(ui, t, role));
-    for (i, (label, kind, danger, size)) in BUTTON_SPECS.into_iter().enumerate() {
+    let parts = button_parts_for(s, &mut |t, role| crate::controls::label_w(ui, t, role), words);
+    for (i, (label, kind, danger, size)) in button_specs(words).into_iter().enumerate() {
         draw_button(ui, &Button { label, kind, danger, size }, parts[i]);
     }
     let fill = ui.theme.control_fill();
@@ -641,7 +712,8 @@ fn draw_buttons(ui: &mut crate::ui::Ui, s: &SampleSetup) {
     let icons = [Glyph::Icon(Icon::Line(LineIcon::Search)), Glyph::Icon(Icon::Line(LineIcon::Filter)), Glyph::More];
     draw_capsule_icons(ui, &c, &icons, fill);
     draw_round_button(ui, parts[5], Glyph::Back, fill);
-    draw_text_capsule(ui, parts[6], values::BUTTON_TEXT_CAPSULE, fill);
+    draw_text_capsule(ui, parts[6], pick(words, values::BUTTON_TEXT_CAPSULE), fill);
+    parts
 }
 
 fn draw_switches(ui: &mut crate::ui::Ui, s: &SampleSetup) {
