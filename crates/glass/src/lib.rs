@@ -5,6 +5,7 @@ pub mod frame_clock;
 pub mod motion;
 pub mod palette;
 pub mod theme;
+pub mod bars;
 pub mod controls;
 pub mod glass_parts;
 pub mod kind;

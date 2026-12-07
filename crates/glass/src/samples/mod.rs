@@ -276,6 +276,53 @@ pub fn menu_parts(s: &SampleSetup) -> crate::overlays::MenuLayout {
     menu_layout(&Menu { items: &items }, menu_anchor(s), values::MENU_W_DP * s.screen.d, &s.screen, None)
 }
 
+/// The two sample headers, one below the other: a tab page's and an opened page's.
+pub fn top_bar_parts(s: &SampleSetup) -> [crate::bars::HeaderRects; 2] {
+    use crate::bars::{HeaderKind, TopBar, top_bar_layout};
+    use crate::icons::{Icon, LineIcon};
+    let d = s.screen.d;
+    let icons = [Icon::Line(LineIcon::Search), Icon::Line(LineIcon::Filter), Icon::Line(LineIcon::Gear)];
+    let tab = TopBar { kind: HeaderKind::Tab, title: values::TOPBAR_TAB_TITLE, icons: &icons[..values::TOPBAR_ICONS], text: None };
+    let opened = TopBar { kind: HeaderKind::Opened, title: values::TOPBAR_OPENED_TITLE, icons: &[], text: Some(values::TOPBAR_OPENED_TEXT) };
+    let mut below = s.screen;
+    below.top_ins += crate::glass_parts::HEADER_ROW_DP * d;
+    [top_bar_layout(&tab, &s.screen, 0.0), top_bar_layout(&opened, &below, words(values::TOPBAR_OPENED_TEXT, d))]
+}
+
+fn top_bar_frame(s: &SampleSetup) -> (Rect, f32) {
+    let d = s.screen.d;
+    let side = crate::glass_parts::SIDE_DP * d;
+    let rows: Vec<Rect> = top_bar_parts(s)
+        .iter()
+        .map(|h| {
+            let x0 = h.lead.map_or(h.title_x, |l| l.x);
+            let x1 = h.trailing.map_or(s.screen.w - side, |t| t.x + t.w);
+            Rect::new(x0, h.cy - crate::glass_parts::CONTROL_DP * d * 0.5, x1 - x0, crate::glass_parts::CONTROL_DP * d)
+        })
+        .collect();
+    (union(&rows), crate::glass_parts::CONTROL_DP * d * 0.5)
+}
+
+pub fn tab_bar_parts(s: &SampleSetup) -> crate::bars::TabBarLayout {
+    crate::bars::tab_bar_layout(values::TAB_LABELS.len(), &s.screen)
+}
+
+pub fn search_parts(s: &SampleSetup) -> crate::bars::SearchLayout {
+    crate::bars::search_layout(&s.screen, !values::SEARCH_TEXT.is_empty(), 0.0)
+}
+
+/// The sample toast above the sample tab bar: the pill and its action button.
+pub fn toast_parts(s: &SampleSetup) -> (Rect, Option<Rect>) {
+    let d = s.screen.d;
+    let t = crate::bars::Toast { text: values::TOAST_TEXT, action: Some(values::TOAST_ACTION) };
+    crate::bars::toast_layout(&t, &s.screen, Some(tab_bar_parts(s).top()), words(values::TOAST_TEXT, d), words(values::TOAST_ACTION, d))
+}
+
+/// The large spinner and the thin bar under it, in the middle of the screen.
+pub fn progress_parts(s: &SampleSetup) -> (Rect, Rect) {
+    crate::bars::progress_layout(s.screen.w * 0.5, s.screen.h * 0.5, s.screen.d)
+}
+
 /// The piece's frame and corner radius, from layout only.
 pub fn frame(kind: Kind, s: &SampleSetup) -> (Rect, f32) {
     match kind {
@@ -290,8 +337,20 @@ pub fn frame(kind: Kind, s: &SampleSetup) -> (Rect, f32) {
         Kind::Alert => (alert_parts(s).panel, crate::glass_parts::DIALOG_R_DP * s.screen.d),
         Kind::TextDialog => (text_dialog_parts(s).panel, crate::glass_parts::DIALOG_R_DP * s.screen.d),
         Kind::Menu => (menu_parts(s).menu, crate::glass_parts::MENU_R_DP * s.screen.d),
-        #[allow(unreachable_patterns)]
-        _ => unimplemented!("{kind:?} has no sample yet"),
+        Kind::TopBar => top_bar_frame(s),
+        Kind::TabBar => (tab_bar_parts(s).bar, crate::glass_parts::BAR_H_DP * s.screen.d * 0.5),
+        Kind::SearchField => {
+            let f = search_parts(s).field;
+            (f, f.h * 0.5)
+        }
+        Kind::Toast => {
+            let p = toast_parts(s).0;
+            (p, p.h * 0.5)
+        }
+        Kind::Progress => {
+            let (spin, bar) = progress_parts(s);
+            (union(&[spin, bar]), spin.h * 0.5)
+        }
     }
 }
 

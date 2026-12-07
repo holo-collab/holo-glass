@@ -65,3 +65,19 @@ pub const MENU_LABELS: [&str; 5] = ["Share", "Copy", "Move", "Rename", "Delete"]
 pub const MENU_RULE_BEFORE: usize = 3;
 pub const MENU_DANGER: usize = 4;
 pub const MENU_W_DP: f32 = 240.0;
+
+pub const TOPBAR_TAB_TITLE: &str = "Glass";
+pub const TOPBAR_ICONS: usize = 3;
+pub const TOPBAR_OPENED_TITLE: &str = "Details";
+pub const TOPBAR_OPENED_TEXT: &str = "Edit";
+
+pub const TAB_LABELS: [&str; 5] = ["Home", "Alerts", "Recent", "Explore", "More"];
+pub const TAB_CHOSEN: usize = 2;
+
+pub const SEARCH_TEXT: &str = "blue";
+pub const SEARCH_HINT: &str = "Search";
+
+pub const TOAST_TEXT: &str = "Saved to your list";
+pub const TOAST_ACTION: &str = "Undo";
+
+pub const PROGRESS_FRAC: f32 = 0.4;
