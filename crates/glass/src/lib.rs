@@ -24,5 +24,7 @@ pub(crate) mod test_gpu;
 mod glass_screen_tests;
 #[cfg(test)]
 mod drawing_tests;
+#[cfg(test)]
+mod board_tests;
 #[cfg(any(feature = "samples", test))]
 pub mod samples;

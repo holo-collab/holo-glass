@@ -1,5 +1,5 @@
 //! The top bar, tab bar, search field, toasts and progress: where everything sits and what a
-//! touch lands on. Drawing comes later.
+//! touch lands on, and `draw` draws them with their motion.
 
 pub use crate::glass_parts::{HeaderKind, HeaderRects, Trailing};
 use crate::glass_parts as gp;
@@ -7,8 +7,13 @@ use crate::icons::Icon;
 use crate::screen::Screen;
 use holo_glass_draw::Rect;
 
+mod draw;
+pub use draw::{draw_progress, draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, head_step, spoke_alpha};
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod draw_tests;
 
 // ---- Top bar ----
 
@@ -167,18 +172,27 @@ pub enum ToastHit {
 /// Manga's `toast_bottom`).
 pub const TOAST_ABOVE_FOOT_DP: f32 = 60.0;
 
-/// The pill and its action button. Above a tab bar (`bar_top`) it is the message pill, 12 dp over
-/// the bar; without one it is the toast pill, `TOAST_ABOVE_FOOT_DP` over the foot's inset and
+/// The pill and its action button. Above a tab bar (`bar_top`) it stands 12 dp over
+/// the bar; without one it stands `TOAST_ABOVE_FOOT_DP` over the foot's inset and
 /// kept 16 dp from the sides. `text_w` and `action_w` are the words' widths in pixels (the action
 /// is left out when the toast has none).
 pub fn toast_layout(t: &Toast, screen: &Screen, bar_top: Option<f32>, text_w: f32, action_w: f32) -> (Rect, Option<Rect>) {
     let action_w = if t.action.is_some() { action_w } else { 0.0 };
     let d = screen.d;
-    match bar_top {
-        Some(top) => gp::message_pill(screen.w, top, text_w, action_w, d),
-        None => gp::toast_pill(0.0, screen.w, screen.h - screen.bot_ins - TOAST_ABOVE_FOOT_DP * d, text_w, action_w, 1, d),
-    }
+    // Holo Manga's pill is clamped to the screen: words wider than the room wrap (up to three
+    // lines) in a taller pill that grows upward.
+    let room = (screen.w - 32.0 * d - gp::toast_pill_chrome(action_w, d)).max(40.0 * d);
+    let lines = ((text_w / room).ceil() as usize).clamp(1, TOAST_MAX_LINES);
+    let text_w = text_w.min(room * lines as f32);
+    let bottom = match bar_top {
+        Some(top) => top - gp::PILL_GAP_ABOVE_BAR_DP * d,
+        None => screen.h - screen.bot_ins - TOAST_ABOVE_FOOT_DP * d,
+    };
+    gp::toast_pill(0.0, screen.w, bottom, text_w, action_w, lines, d)
 }
+
+/// The most lines a toast's words take.
+pub const TOAST_MAX_LINES: usize = 3;
 
 /// What a touch on a toast lands on; `None` is off the pill.
 pub fn toast_hit(pill: &Rect, action: Option<Rect>, x: f32, y: f32) -> Option<ToastHit> {

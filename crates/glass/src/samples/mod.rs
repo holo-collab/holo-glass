@@ -591,9 +591,37 @@ pub fn draw_piece_at(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32) -> Dr
             let grow = sample_form(ui, Channel::Menu);
             crate::overlays::draw_menu(ui, &crate::overlays::Menu { items: &items }, &l, grow);
         }
-        _ => {
-            let (pal, d) = (ui.pal(), ui.d());
-            crate::glass::glass_surface(ui.batch, pal, d, frame, radius, ui.theme.control_fill(), pal.bg, true);
+        Kind::TopBar => {
+            let text_w = crate::controls::label_w(ui, values::TOPBAR_OPENED_TEXT, crate::palette::Role::Button);
+            let parts = top_bar_parts_with(&s, text_w);
+            for (spec, h) in top_bar_specs().iter().zip(parts.iter()) {
+                crate::bars::draw_top_bar(ui, spec, h);
+            }
+        }
+        Kind::TabBar => {
+            if ui.motion.untouched(Channel::TabX) {
+                ui.motion.place(Channel::TabX, values::TAB_CHOSEN as f32);
+            }
+            let t = crate::bars::TabBar { items: &TAB_ITEMS, chosen: values::TAB_CHOSEN };
+            crate::bars::draw_tab_bar(ui, &t, &tab_bar_parts(&s));
+        }
+        Kind::SearchField => {
+            let f = crate::bars::SearchField { text: values::SEARCH_TEXT, hint: values::SEARCH_HINT, focused: true };
+            let grow = sample_form(ui, Channel::Search);
+            crate::bars::draw_search_field(ui, &f, &search_parts(&s), grow);
+        }
+        Kind::Toast => {
+            let t = toast_spec(true);
+            let em = crate::palette::Role::Chip;
+            let (tw, aw) = (crate::controls::label_w(ui, values::TOAST_TEXT, em), crate::controls::label_w(ui, values::TOAST_ACTION, em));
+            let (pill, action) = toast_parts_with(&s, true, tw, aw);
+            let form = sample_form(ui, Channel::Toast);
+            crate::bars::draw_toast(ui, &t, pill, action, form);
+        }
+        Kind::Progress => {
+            let (spin, bar) = progress_parts(&s);
+            crate::bars::draw_progress(ui, &crate::bars::Progress::Spinner, spin, 0.0);
+            crate::bars::draw_progress(ui, &crate::bars::Progress::Bar { frac: values::PROGRESS_FRAC }, bar, 0.0);
         }
     }
     Drawn { kind, frame, radius, list: info.0, heading_x: info.1, rows_x: info.2, highlight_row: info.3 }
