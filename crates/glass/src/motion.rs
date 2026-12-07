@@ -1016,6 +1016,27 @@ mod tests {
     }
 
     #[test]
+    fn reduce_motion_on_zeroes_every_spring_velocity() {
+        let mut m = Motion::new();
+        m.set_theme(&modern());
+        m.begin_frame(3, 0.0);
+        m.aim(Channel::Menu, 1.0);
+        m.knob_at(10.0, 20.0, 0.0);
+        m.knob_at(10.0, 20.0, 1.0);
+        m.set_touch(Some((120.0, 110.0)));
+        m.lift_free((100.0, 100.0, 150.0, 40.0), None, false);
+        m.hover_in.go(1.0);
+        m.press(true, true);
+        m.advance(30.0);
+        let moving = |m: &Motion| m.springs().any(|s| s.v != 0.0) || m.knobs.iter().any(|n| n.spring.v != 0.0) || m.lifts.iter().any(|n| n.spring.v != 0.0);
+        assert!(moving(&m), "the setup must have something in flight");
+        let mut t = modern();
+        t.reduce_motion = true;
+        m.set_theme(&t);
+        assert!(!moving(&m), "a spring kept its velocity");
+    }
+
+    #[test]
     fn knobs_live_in_the_store_not_the_thread() {
         let mut m1 = Motion::new();
         let mut m2 = Motion::new();
