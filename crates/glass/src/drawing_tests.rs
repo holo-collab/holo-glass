@@ -50,7 +50,11 @@ fn every_kind_draws_a_panel_over_the_sample_picture_in_every_variant() {
                 assert_eq!(img.len() as u32, w * h * 4);
                 // The picture is not one flat colour.
                 let a = px(&img, w, 3, 3);
-                assert!((0..h).step_by(29).any(|y| (0..w).step_by(37).any(|x| px(&img, w, x, y) != a)), "{kind:?} drew a blank picture");
+                // Looked for where the piece is: a thin one (the progress bar, the spinner) on a plain
+                // page is smaller than a coarse grid over the whole screen would catch.
+                let f = drawn.frame;
+                let (x0, x1, y0, y1) = (f.x.max(0.0) as u32, ((f.x + f.w) as u32).min(w - 1), f.y.max(0.0) as u32, ((f.y + f.h) as u32).min(h - 1));
+                assert!((y0..=y1).step_by(2).any(|y| (x0..=x1).step_by(2).any(|x| px(&img, w, x, y) != a)), "{kind:?} drew a blank picture");
             }
         }
     }

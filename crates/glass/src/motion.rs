@@ -341,6 +341,28 @@ impl Motion {
         self.channels[ch.index()].to
     }
 
+    /// Puts a channel at `at` and at rest there at once (a piece that is simply there when it is
+    /// first drawn, such as the tab mark on the tab the page opened on).
+    pub fn place(&mut self, ch: Channel, at: f32) {
+        let s = &mut self.channels[ch.index()];
+        s.x = at;
+        s.to = at;
+        s.v = 0.0;
+    }
+
+    /// The channel has never been aimed anywhere: at 0, aimed at 0, at rest.
+    pub fn untouched(&self, ch: Channel) -> bool {
+        let s = &self.channels[ch.index()];
+        s.x == 0.0 && s.to == 0.0 && s.v == 0.0
+    }
+
+    /// Turns the glass lens on or off for what is drawn next, and says what it was: pieces on a
+    /// panel's own glass draw their buttons flat, because a lens there would show the page
+    /// behind the panel. The caller puts it back.
+    pub fn set_lens(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.lens, on)
+    }
+
     pub fn spring(&self, ch: Channel) -> &Spring {
         &self.channels[ch.index()]
     }

@@ -4,6 +4,7 @@ pub mod page;
 pub mod values;
 
 use crate::kind::Kind;
+use crate::motion::Channel;
 use crate::screen::Screen;
 use crate::theme::{Look, Theme, ThemeMode};
 use holo_glass_draw::Rect;
@@ -28,6 +29,7 @@ pub const VARIANTS: [(&str, Look, bool, bool); 4] = [
     ("classic", Look::Classic, true, true),
 ];
 
+#[derive(Clone, Copy)]
 pub struct SampleSetup {
     pub theme: Theme,
     pub screen: Screen,
@@ -279,6 +281,30 @@ fn list_frame_of(s: &SampleSetup) -> (Rect, f32) {
     (list_parts(s).frame.panel, crate::glass_parts::SHEET_R_DP * s.screen.d)
 }
 
+/// The sample sheet's spec.
+pub fn sheet_spec() -> crate::overlays::Sheet<'static> {
+    crate::overlays::Sheet { title: values::SHEET_TITLE, rows: &values::SHEET_ROWS, chosen: Some(values::SHEET_CHOSEN), cancel: Some(values::SHEET_CANCEL) }
+}
+
+pub fn alert_spec() -> crate::overlays::Alert<'static> {
+    crate::overlays::Alert { title: values::ALERT_TITLE, message: values::ALERT_MESSAGE, cancel: Some(values::ALERT_CANCEL), go: values::ALERT_GO, danger: true }
+}
+
+pub fn text_entry_spec() -> crate::overlays::TextEntry<'static> {
+    crate::overlays::TextEntry { title: values::TEXT_TITLE, message: values::TEXT_MESSAGE, text: values::TEXT_VALUE, hint: values::TEXT_HINT, error: false, cancel: values::TEXT_CANCEL, go: values::TEXT_GO }
+}
+
+/// The sample menu's items.
+pub fn menu_items() -> Vec<crate::overlays::MenuItem<'static>> {
+    use crate::icons::{Icon, LineIcon};
+    let icons = [LineIcon::Copy, LineIcon::Copy, LineIcon::Down, LineIcon::Tag, LineIcon::Trash];
+    values::MENU_LABELS
+        .iter()
+        .enumerate()
+        .map(|(i, &label)| crate::overlays::MenuItem { label, icon: Some(Icon::Line(icons[i])), danger: i == values::MENU_DANGER, rule_before: i == values::MENU_RULE_BEFORE })
+        .collect()
+}
+
 /// The sample sheet.
 pub fn sheet_parts(s: &SampleSetup) -> crate::overlays::SheetLayout {
     let sheet = crate::overlays::Sheet { title: values::SHEET_TITLE, rows: &values::SHEET_ROWS, chosen: Some(values::SHEET_CHOSEN), cancel: Some(values::SHEET_CANCEL) };
@@ -316,15 +342,34 @@ pub fn menu_parts(s: &SampleSetup) -> crate::overlays::MenuLayout {
 
 /// The two sample headers, one below the other: a tab page's and an opened page's.
 pub fn top_bar_parts(s: &SampleSetup) -> [crate::bars::HeaderRects; 2] {
-    use crate::bars::{HeaderKind, TopBar, top_bar_layout};
-    use crate::icons::{Icon, LineIcon};
     let d = s.screen.d;
-    let icons = [Icon::Line(LineIcon::Search), Icon::Line(LineIcon::Filter), Icon::Line(LineIcon::Gear)];
-    let tab = TopBar { kind: HeaderKind::Tab, title: values::TOPBAR_TAB_TITLE, icons: &icons[..values::TOPBAR_ICONS], text: None };
-    let opened = TopBar { kind: HeaderKind::Opened, title: values::TOPBAR_OPENED_TITLE, icons: &[], text: Some(values::TOPBAR_OPENED_TEXT) };
+    top_bar_parts_with(s, words(values::TOPBAR_OPENED_TEXT, d))
+}
+
+/// The two sample headers' icons.
+pub const TOPBAR_ICON_SET: [crate::icons::Icon; 3] = [
+    crate::icons::Icon::Line(crate::icons::LineIcon::Search),
+    crate::icons::Icon::Line(crate::icons::LineIcon::Filter),
+    crate::icons::Icon::Line(crate::icons::LineIcon::Gear),
+];
+
+/// A tab page's header and an opened page's, as specs.
+pub fn top_bar_specs() -> [crate::bars::TopBar<'static>; 2] {
+    use crate::bars::{HeaderKind, TopBar};
+    [
+        TopBar { kind: HeaderKind::Tab, title: values::TOPBAR_TAB_TITLE, icons: &TOPBAR_ICON_SET[..values::TOPBAR_ICONS], text: None },
+        TopBar { kind: HeaderKind::Opened, title: values::TOPBAR_OPENED_TITLE, icons: &[], text: Some(values::TOPBAR_OPENED_TEXT) },
+    ]
+}
+
+/// `top_bar_parts` with the text button's words `text_w` pixels wide.
+pub fn top_bar_parts_with(s: &SampleSetup, text_w: f32) -> [crate::bars::HeaderRects; 2] {
+    use crate::bars::top_bar_layout;
+    let d = s.screen.d;
+    let [tab, opened] = top_bar_specs();
     let mut below = s.screen;
     below.top_ins += crate::glass_parts::HEADER_ROW_DP * d;
-    [top_bar_layout(&tab, &s.screen, 0.0), top_bar_layout(&opened, &below, words(values::TOPBAR_OPENED_TEXT, d))]
+    [top_bar_layout(&tab, &s.screen, 0.0), top_bar_layout(&opened, &below, text_w)]
 }
 
 fn top_bar_frame(s: &SampleSetup) -> (Rect, f32) {
@@ -341,6 +386,15 @@ fn top_bar_frame(s: &SampleSetup) -> (Rect, f32) {
     (union(&rows), crate::glass_parts::CONTROL_DP * d * 0.5)
 }
 
+/// The sample tab bar's five tabs.
+pub const TAB_ITEMS: [crate::bars::TabItem<'static>; 5] = [
+    crate::bars::TabItem { label: values::TAB_LABELS[0], icon: crate::icons::Icon::Tab(crate::icons::TabShape::Books) },
+    crate::bars::TabItem { label: values::TAB_LABELS[1], icon: crate::icons::Icon::Tab(crate::icons::TabShape::Bell) },
+    crate::bars::TabItem { label: values::TAB_LABELS[2], icon: crate::icons::Icon::Tab(crate::icons::TabShape::Clock) },
+    crate::bars::TabItem { label: values::TAB_LABELS[3], icon: crate::icons::Icon::Tab(crate::icons::TabShape::Compass) },
+    crate::bars::TabItem { label: values::TAB_LABELS[4], icon: crate::icons::Icon::Tab(crate::icons::TabShape::Dots) },
+];
+
 pub fn tab_bar_parts(s: &SampleSetup) -> crate::bars::TabBarLayout {
     crate::bars::tab_bar_layout(values::TAB_LABELS.len(), &s.screen)
 }
@@ -349,11 +403,20 @@ pub fn search_parts(s: &SampleSetup) -> crate::bars::SearchLayout {
     crate::bars::search_layout(&s.screen, !values::SEARCH_TEXT.is_empty(), 0.0)
 }
 
+/// The sample toast's spec.
+pub fn toast_spec(with_action: bool) -> crate::bars::Toast<'static> {
+    crate::bars::Toast { text: values::TOAST_TEXT, action: with_action.then_some(values::TOAST_ACTION) }
+}
+
 /// The sample toast above the sample tab bar: the pill and its action button.
 pub fn toast_parts(s: &SampleSetup) -> (Rect, Option<Rect>) {
     let d = s.screen.d;
-    let t = crate::bars::Toast { text: values::TOAST_TEXT, action: Some(values::TOAST_ACTION) };
-    crate::bars::toast_layout(&t, &s.screen, Some(tab_bar_parts(s).top()), words(values::TOAST_TEXT, d), words(values::TOAST_ACTION, d))
+    toast_parts_with(s, true, words(values::TOAST_TEXT, d), words(values::TOAST_ACTION, d))
+}
+
+/// `toast_parts` with the words' widths measured (pixels).
+pub fn toast_parts_with(s: &SampleSetup, with_action: bool, text_w: f32, action_w: f32) -> (Rect, Option<Rect>) {
+    crate::bars::toast_layout(&toast_spec(with_action), &s.screen, Some(tab_bar_parts(s).top()), text_w, action_w)
 }
 
 /// The large spinner and the thin bar under it, in the middle of the screen.
@@ -454,6 +517,12 @@ pub fn draw(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32, _words: Words)
     draw_piece_at(ui, kind, scroll_frac)
 }
 
+/// How open an overlay sample is: as far as its channel has been aimed, or fully open at rest when
+/// nothing ever aimed it (a fresh motion store shows every sample whole).
+pub fn sample_form(ui: &crate::ui::Ui, ch: Channel) -> f32 {
+    if ui.motion.untouched(ch) { 1.0 } else { ui.motion.form(ch) }
+}
+
 /// The piece alone, with no page under it (the caller drew one).
 pub fn draw_piece(ui: &mut crate::ui::Ui, kind: Kind) -> Drawn {
     draw_piece_at(ui, kind, 0.0)
@@ -500,6 +569,27 @@ pub fn draw_piece_at(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32) -> Dr
             info.1 = values::LIST_HEADINGS.first().map(|_| g0.text_x);
             let cur = Rect::new(f.list.x, f.list.y + values::LIST_CURRENT as f32 * l.row_h - list.scroll, f.list.w, l.row_h);
             info.3 = Some(crate::glass_parts::list_row_grid(cur, true, false, s.screen.d).hl);
+        }
+        Kind::Sheet => {
+            let (sheet, l) = (sheet_spec(), sheet_parts(&s));
+            let form = sample_form(ui, Channel::Sheet);
+            crate::overlays::draw_sheet(ui, &sheet, &l, form);
+        }
+        Kind::Alert => {
+            let (a, l) = (alert_spec(), alert_parts(&s));
+            let form = sample_form(ui, Channel::Sheet);
+            crate::overlays::draw_alert(ui, &a, &l, form);
+        }
+        Kind::TextDialog => {
+            let (t, l) = (text_entry_spec(), text_dialog_parts(&s));
+            let form = sample_form(ui, Channel::Sheet);
+            crate::overlays::draw_text_entry(ui, &t, &l, form);
+        }
+        Kind::Menu => {
+            let items = menu_items();
+            let l = menu_parts(&s);
+            let grow = sample_form(ui, Channel::Menu);
+            crate::overlays::draw_menu(ui, &crate::overlays::Menu { items: &items }, &l, grow);
         }
         _ => {
             let (pal, d) = (ui.pal(), ui.d());

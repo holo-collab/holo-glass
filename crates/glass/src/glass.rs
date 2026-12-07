@@ -347,6 +347,86 @@ pub fn draw_check(batch: &mut Batch, cx: f32, cy: f32, size: f32, width: f32, co
     batch.stroke(cx - 2.5 * k, cy + 5.0 * k, cx + 7.0 * k, cy - 5.0 * k, width, col);
 }
 
+/// The glass of a bottom sheet with its grab handle. Words inside it are the ink colour.
+pub fn draw_sheet_frame(batch: &mut Batch, pal: &Palette, d: f32, sheet: Rect, fill: Fill, under: u32) {
+    glass_surface(batch, pal, d, sheet, crate::glass_parts::SHEET_R_DP * d, fill, under, true);
+    batch.rect(crate::glass_parts::sheet_grab(sheet, d), Rgba::hex(pal.off).with_alpha(pal.off_alpha), 2.5 * d);
+}
+
+/// The glass of a confirmation box.
+pub fn draw_dialog_frame(batch: &mut Batch, pal: &Palette, d: f32, b: Rect, fill: Fill, under: u32) {
+    glass_surface(batch, pal, d, b, crate::glass_parts::DIALOG_R_DP * d, fill, under, true);
+}
+
+/// The glass of a menu while it grows out of (or shrinks back into) its button: `m` is the shape
+/// from `motion::menu_shape`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_menu_frame_live(batch: &mut Batch, pal: &Palette, d: f32, m: Rect, radius: f32, fill: Fill, under: u32, live: holo_glass_draw::glass::Live) {
+    glass_surface_live(batch, pal, d, m, radius, fill, under, true, live);
+}
+
+/// A rule between groups of a menu.
+pub fn draw_menu_rule(batch: &mut Batch, pal: &Palette, d: f32, menu: Rect, y: f32, alpha: f32) {
+    batch.rect(Rect::new(menu.x, y + 4.0 * d, menu.w, d), Rgba::hex(pal.text).with_alpha(0.08 * alpha), 0.0);
+}
+
+/// The kit's search field: a plain capsule in the neutral field grey (no glass, no rim, no
+/// shadow), `strength` 0..1 while it grows out of its button. Its words and magnifier are laid
+/// over it by the caller.
+pub fn draw_search_field(batch: &mut Batch, pal: &Palette, _d: f32, rect: Rect, radius: f32, strength: f32) {
+    batch.rect(rect, Rgba::hex(pal.raised).with_alpha(strength), radius);
+}
+
+/// The kit's clear mark: a round grey disc (18 dp) with a small cross cut out of it in the field's
+/// own grey, centred at (`cx`, `cy`).
+pub fn draw_clear_disc(batch: &mut Batch, pal: &Palette, d: f32, cx: f32, cy: f32) {
+    if pal.square {
+        batch.rect(Rect::new(cx - 9.0 * d, cy - 9.0 * d, 18.0 * d, 18.0 * d), Rgba::hex(pal.sub), 0.0);
+    } else {
+        batch.circle(cx, cy, 9.0 * d, Rgba::hex(pal.sub));
+    }
+    let k = 3.2 * d;
+    let w = 1.7 * d;
+    let hole = Rgba::hex(pal.raised);
+    batch.stroke(cx - k, cy - k, cx + k, cy + k, w, hole);
+    batch.stroke(cx + k, cy - k, cx - k, cy + k, w, hole);
+}
+
+/// The magnifier of a search button or field, centred on (`cx`, `cy`).
+pub fn draw_search_icon(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
+    let (gx, gy, r) = (cx - 1.8 * d, cy - 1.8 * d, 6.2 * d);
+    batch.outline_raw(Rect::new(gx - r, gy - r, r * 2.0, r * 2.0), col, r, 2.0 * d);
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    let (a, b) = (r + 0.4 * d, r + 6.4 * d);
+    batch.stroke(gx + a * k, gy + a * k, gx + b * k, gy + b * k, 2.4 * d, col);
+}
+
+/// The bar itself: glass, the big shadow.
+pub fn draw_bar(batch: &mut Batch, pal: &Palette, d: f32, bar: Rect, fill: Fill, under: u32) {
+    glass_surface(batch, pal, d, bar, bar.h * 0.5, fill, under, true);
+}
+
+/// The tab bar's chosen mark. Modern with Frosted glass on: the same small lens as the
+/// segmented control's thumb, quiet at rest, lifting while the mark travels between tabs. `fade`
+/// 0..1 takes it away by the shader's own materialise. Otherwise the flat tinted pill. The icons
+/// and words are laid over it afterwards, crisp.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tab_mark(batch: &mut Batch, motion: &mut crate::motion::Motion, pal: &Palette, d: f32, mark: Rect, zone: Rect, fade: f32, moving: bool) {
+    if pal.round && motion.lens_on() {
+        if fade <= 0.002 {
+            return;
+        }
+        // The lift is remembered by the bar, which stays put, not by the mark, which moves: one
+        // lift then lasts the mark's whole trip.
+        let lift = motion.lift_mark((zone.x, zone.y, zone.w, zone.h), moving);
+        let capsule = chosen_capsule(pal);
+        draw_mark(batch, pal, d, mark, lift, fade, lens_body_on_glass(pal), &MarkRest { colour: capsule.with_alpha(fade), dark: 0.0, alpha: 1.0, blur: 1.0, shadow: None });
+        return;
+    }
+    let fill = if pal.round { chosen_capsule(pal).with_alpha(fade) } else { on_fill(pal).with_alpha(on_fill(pal).0[3] * fade) };
+    batch.rect(mark, fill, mark.h * 0.5);
+}
+
 /// The dim behind a sheet, dialog or menu.
 pub fn draw_scrim(batch: &mut Batch, pal: &Palette, screen: Rect) {
     batch.rect(screen, Rgba::hex(pal.scrim).with_alpha(pal.scrim_alpha), 0.0);

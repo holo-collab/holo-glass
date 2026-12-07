@@ -90,7 +90,7 @@ pub fn draw_round_button(ui: &mut Ui, rect: Rect, glyph: Glyph, fill: Fill) {
     draw_glyph(ui, rect, glyph);
 }
 
-fn draw_glyph(ui: &mut Ui, boxed: Rect, glyph: Glyph) {
+pub(crate) fn draw_glyph(ui: &mut Ui, boxed: Rect, glyph: Glyph) {
     let (pal, d) = (ui.pal(), ui.d());
     let ink = glass_ink(pal, false);
     let (cx, cy) = (boxed.x + boxed.w * 0.5, boxed.y + boxed.h * 0.5);

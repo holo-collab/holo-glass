@@ -1,14 +1,21 @@
 //! Sheets, alerts, the text dialog and menus: where everything sits and what a touch lands on.
 //! Each piece is a spec (the app's words), a layout (rectangles) and a `hit`; `None` from a hit
-//! means the touch is outside the piece (the app closes it). Drawing comes later.
+//! means the touch is outside the piece (the app closes it). `draw` draws them, with their motion.
 
 use crate::glass_parts::{self as gp, TextDialog};
 use crate::icons::Icon;
 use crate::screen::Screen;
 use holo_glass_draw::Rect;
 
+mod draw;
+pub mod grow;
+pub mod overlay_motion;
+pub use draw::{draw_alert, draw_menu, draw_sheet, draw_text_entry};
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod draw_tests;
 
 /// The height of one row of a sheet, in dp.
 pub const SHEET_ROW_DP: f32 = 60.0;
