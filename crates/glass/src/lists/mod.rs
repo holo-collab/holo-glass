@@ -59,24 +59,39 @@ pub enum RowHit {
     End(usize),
 }
 
-/// How wide the sample button at a row's end is taken to be when only its letters are known:
-/// the drawing measures the real width; layout needs one number to place the box.
-const END_BUTTON_LETTER_DP: f32 = 8.0;
+/// The text size of a row button's word and the widest it is measured in, in dp (Holo Manga's
+/// settings rows). The button is the measured word plus 32 dp.
+pub const END_BUTTON_EM_DP: f32 = 15.0;
+pub const END_BUTTON_CAP_DP: f32 = 84.0;
+pub const END_BUTTON_PAD_DP: f32 = 32.0;
 
-fn row_end(end: &End, d: f32) -> RowEnd {
+/// The button's width, as Holo Manga's `settings_row_grid` sizes it: the word as the drawing
+/// measured it (`measured`, pixels, at most 84 dp) plus 32 dp. Before anything is measured Holo
+/// Manga's layout guesses a little wide on purpose: 0.7 of the text size per letter.
+fn end_button_w(label: &str, measured: Option<f32>, d: f32) -> f32 {
+    let word = match measured {
+        Some(px) => px.min(END_BUTTON_CAP_DP * d),
+        None => (label.chars().count() as f32 * END_BUTTON_EM_DP * 0.7).min(END_BUTTON_CAP_DP) * d,
+    };
+    word + END_BUTTON_PAD_DP * d
+}
+
+fn row_end(end: &End, measured: Option<f32>, d: f32) -> RowEnd {
     match end {
         End::None => RowEnd::None,
         End::Chevron | End::Value(_) | End::Tick(_) => RowEnd::Glyph,
         End::Switch(_) => RowEnd::Switch,
-        End::Button(label) => RowEnd::Button(ui_parts::button_width(label.chars().count() as f32 * END_BUTTON_LETTER_DP * d, 0.0, d)),
+        End::Button(label) => RowEnd::Button(end_button_w(label, measured, d)),
     }
 }
 
 /// A card in the column starting at `x` (the page's left edge) and `w` wide, its label or first
 /// row from `top`. `desc_lines` is how many grey lines each row's description takes (the caller
 /// measured them); missing entries count as none. The card sits `MARGIN_DP` in from the column's
-/// sides, its label and note on the card's text line.
-pub fn card_layout(card: &Card, x: f32, top: f32, w: f32, desc_lines: &[usize], d: f32) -> CardLayout {
+/// sides, its label and note on the card's text line. `end_ws` is the width in pixels of each
+/// row's button word as the drawing measures it (the same font and size, `END_BUTTON_EM_DP`), so
+/// the tap box is the drawn box; a row without an entry is guessed like Holo Manga does.
+pub fn card_layout(card: &Card, x: f32, top: f32, w: f32, desc_lines: &[usize], end_ws: &[f32], d: f32) -> CardLayout {
     let mut y = top;
     let label = card.label.map(|_| {
         y += gp::LABEL_TOP_DP * d;
@@ -95,7 +110,7 @@ pub fn card_layout(card: &Card, x: f32, top: f32, w: f32, desc_lines: &[usize], 
             Lead::None => RowLead::None,
             Lead::Icon(_) => RowLead::Icon,
         };
-        rows.push((r, gp::row_grid(r, lead, row_end(&row.end, d), d)));
+        rows.push((r, gp::row_grid(r, lead, row_end(&row.end, end_ws.get(i).copied(), d), d)));
         y += h;
     }
     let rect = Rect::new(cx, card_top, cw, y - card_top);

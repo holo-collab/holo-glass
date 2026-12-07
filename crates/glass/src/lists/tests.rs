@@ -15,7 +15,7 @@ fn rows() -> [Row<'static>; 3] {
 fn a_card_stacks_its_rows_and_hits_row_and_end_apart() {
     let rs = rows();
     let card = Card { label: Some("General"), rows: &rs, note: Some("A note.") };
-    let l = card_layout(&card, 0.0, 100.0, 780.0, &[0, 0, 2], 2.0);
+    let l = card_layout(&card, 0.0, 100.0, 780.0, &[0, 0, 2], &[], 2.0);
     assert_eq!(l.rows.len(), 3);
     for w in l.rows.windows(2) {
         assert_eq!(w[0].0.y + w[0].0.h, w[1].0.y, "rows are contiguous");
@@ -38,7 +38,7 @@ fn a_card_stacks_its_rows_and_hits_row_and_end_apart() {
 fn a_one_line_row_is_56_dp_and_a_described_row_grows() {
     let rs = rows();
     let card = Card { label: None, rows: &rs, note: None };
-    let l = card_layout(&card, 0.0, 100.0, 780.0, &[0, 0, 2], 2.0);
+    let l = card_layout(&card, 0.0, 100.0, 780.0, &[0, 0, 2], &[], 2.0);
     assert_eq!(l.rows[0].0.h, gp::ROW_MIN_ONE_DP * 2.0);
     assert_eq!(l.rows[2].0.h, gp::row_min_dp(2) * 2.0);
     assert!(l.rows[2].0.h > l.rows[0].0.h);
@@ -124,4 +124,33 @@ fn list_samples_lie_inside_the_screen() {
             }
         }
     }
+}
+
+/// Holo Manga sizes a row's button as the measured word (at most 84 dp) plus 32 dp, and the tap
+/// box and the drawn box are that one rectangle: the caller measures, layout uses the number.
+#[test]
+fn a_row_button_is_the_measured_word_plus_32_dp_and_its_tap_box_is_the_drawn_box() {
+    let rs = rows();
+    let card = Card { label: None, rows: &rs, note: None };
+    let d = 2.0;
+    for measured in [40.0f32, 100.0, 300.0] {
+        let l = card_layout(&card, 0.0, 100.0, 780.0, &[0, 0, 2], &[0.0, 0.0, measured], d);
+        let b = l.rows[2].1.end.unwrap();
+        assert_eq!(b.w, measured.min(84.0 * d) + 32.0 * d, "measured {measured}");
+        let (my, edge) = (b.y + b.h * 0.5, b.x);
+        assert_eq!(l.hit(edge + 1.0, my), Some(RowHit::End(2)), "just inside the drawn box");
+        assert_eq!(l.hit(edge - 1.0, my), Some(RowHit::Row(2)), "just outside it");
+    }
+}
+
+/// Before anything is measured Holo Manga guesses a little wide (a letter is 0.7 of the 15 dp
+/// text size, at most 84 dp); the kit keeps the same guess.
+#[test]
+fn a_row_button_not_yet_measured_is_guessed_like_holo_manga() {
+    let rs = rows();
+    let card = Card { label: None, rows: &rs, note: None };
+    let d = 2.0;
+    let l = card_layout(&card, 0.0, 100.0, 780.0, &[0, 0, 2], &[], d);
+    let b = l.rows[2].1.end.unwrap();
+    assert_eq!(b.w, ("Go".chars().count() as f32 * 15.0 * 0.7).min(84.0) * d + 32.0 * d);
 }

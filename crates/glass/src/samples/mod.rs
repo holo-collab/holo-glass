@@ -193,7 +193,7 @@ pub fn rows_parts(s: &SampleSetup) -> crate::lists::CardLayout {
         Row { title: t[4], desc: ds[4], lead: Lead::None, end: End::Tick(true) },
     ];
     let card = Card { label: Some(values::ROWS_LABEL), rows: &rows, note: Some(values::ROWS_NOTE) };
-    card_layout(&card, 0.0, top, s.screen.w, &values::ROWS_DESC_LINES, d)
+    card_layout(&card, 0.0, top, s.screen.w, &values::ROWS_DESC_LINES, &[], d)
 }
 
 fn rows_frame(s: &SampleSetup) -> (Rect, f32) {
