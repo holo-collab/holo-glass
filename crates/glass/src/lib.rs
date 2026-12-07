@@ -5,3 +5,11 @@ pub mod frame_clock;
 pub mod motion;
 pub mod palette;
 pub mod theme;
+pub mod glass_parts;
+pub mod kind;
+pub mod modal;
+pub mod screen;
+pub mod ui_parts;
+pub mod icons;
+#[cfg(feature = "samples")]
+pub mod samples;
