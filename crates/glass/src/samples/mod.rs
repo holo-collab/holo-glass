@@ -68,29 +68,44 @@ fn union(rects: &[Rect]) -> Rect {
     Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
+/// How wide a sample's words are: a measurer from the caller (the real font) or, for layout
+/// checks with no font, a fixed width per letter.
+pub type Measure<'a> = &'a mut dyn FnMut(&str, crate::palette::Role) -> f32;
+
+/// The seven button specs of the sample: label, kind, danger, size.
+pub const BUTTON_SPECS: [(&str, crate::controls::ButtonKind, bool, crate::controls::ButtonSize); 4] = [
+    (values::BUTTON_PRIMARY, crate::controls::ButtonKind::Primary, false, crate::controls::ButtonSize::Main),
+    (values::BUTTON_TINTED, crate::controls::ButtonKind::Tinted, false, crate::controls::ButtonSize::Row),
+    (values::BUTTON_QUIET, crate::controls::ButtonKind::Quiet, false, crate::controls::ButtonSize::Standard),
+    (values::BUTTON_DANGER, crate::controls::ButtonKind::Quiet, true, crate::controls::ButtonSize::Row),
+];
+
 /// The seven button parts, laid left to right and wrapped at the right edge: their rectangles.
+/// Words are a fixed width per letter; the drawing measures them (`button_parts_with`).
 pub fn button_parts(s: &SampleSetup) -> Vec<Rect> {
-    use crate::controls::{Button, ButtonKind, ButtonSize, button_rect, capsule, round_button, text_capsule};
+    let d = s.screen.d;
+    button_parts_with(s, &mut |t, _| words(t, d))
+}
+
+/// `button_parts` with the words' widths from `measure` (pixels).
+pub fn button_parts_with(s: &SampleSetup, measure: Measure) -> Vec<Rect> {
+    use crate::controls::{Button, ButtonKind, button_rect, capsule, round_button, text_capsule};
+    use crate::palette::Role;
     type Make<'a> = Box<dyn Fn(f32, f32) -> Rect + 'a>;
     let d = s.screen.d;
     let (left, top, right) = column(s);
     let gap = values::STACK_GAP_DP * d;
     let theme = s.theme;
     let mut makers: Vec<Make> = Vec::new();
-    let specs = [
-        (values::BUTTON_PRIMARY, ButtonKind::Primary, false, ButtonSize::Main),
-        (values::BUTTON_TINTED, ButtonKind::Tinted, false, ButtonSize::Row),
-        (values::BUTTON_QUIET, ButtonKind::Quiet, false, ButtonSize::Standard),
-        (values::BUTTON_DANGER, ButtonKind::Quiet, true, ButtonSize::Row),
-    ];
-    for (label, kind, danger, size) in specs {
-        makers.push(Box::new(move |r, cy| {
-            button_rect(&Button { label, kind, danger, size }, r, cy, words(label, d), &theme, d)
-        }));
+    for (label, kind, danger, size) in BUTTON_SPECS {
+        let role = if kind == ButtonKind::Primary { Role::PrimaryButton } else { Role::Button };
+        let w = measure(label, role);
+        makers.push(Box::new(move |r, cy| button_rect(&Button { label, kind, danger, size }, r, cy, w, &theme, d)));
     }
+    let tw = measure(values::BUTTON_TEXT_CAPSULE, Role::Button);
     makers.push(Box::new(move |r, cy| capsule(r, cy, values::CAPSULE_BUTTONS, d).rect));
     makers.push(Box::new(move |r, cy| round_button(r - 44.0 * d, cy, d)));
-    makers.push(Box::new(move |r, cy| text_capsule(r, cy, words(values::BUTTON_TEXT_CAPSULE, d), d)));
+    makers.push(Box::new(move |r, cy| text_capsule(r, cy, tw, d)));
     let (mut x, mut y, mut row_h) = (left, top, 0.0f32);
     let mut out = Vec::new();
     for make in &makers {
@@ -107,11 +122,14 @@ pub fn button_parts(s: &SampleSetup) -> Vec<Rect> {
     out
 }
 
+/// The room the button parts may use: the column's width (measured words fit more to a row than
+/// the layout-only guess does) and as high as the layout-only guess, which wraps at least as often.
 fn button_frame(s: &SampleSetup) -> (Rect, f32) {
     let parts = button_parts(s);
     let f = union(&parts);
+    let (left, _, right) = column(s);
     let r = parts.iter().map(|p| p.h * 0.5).fold(0.0, f32::max);
-    (f, r)
+    (Rect::new(left, f.y, right - left, f.h), r)
 }
 
 /// The switch rows (their switches) and tick rows (their ticks), stacked on the right.
@@ -138,8 +156,14 @@ fn switch_frame(s: &SampleSetup) -> (Rect, f32) {
 
 pub fn chips_parts(s: &SampleSetup) -> crate::controls::ChipRow {
     let d = s.screen.d;
+    chips_parts_with(s, &mut |t, _| words(t, d))
+}
+
+/// `chips_parts` with the chips' words measured by `measure` (pixels).
+pub fn chips_parts_with(s: &SampleSetup, measure: Measure) -> crate::controls::ChipRow {
+    let d = s.screen.d;
     let (left, top, right) = column(s);
-    let ws: Vec<f32> = values::CHIPS.iter().map(|c| words(c, d)).collect();
+    let ws: Vec<f32> = values::CHIPS.iter().map(|c| measure(c, crate::palette::Role::Chip)).collect();
     crate::controls::chip_row(left, top, right, &ws, values::CHIPS_SCROLL_DP * d, d)
 }
 
@@ -374,15 +398,68 @@ pub struct Drawn {
     pub highlight_row: Option<Rect>,
 }
 
-/// The busy sample picture, then the piece over it at rest. (Until the pieces are drawn the
-/// piece is its frame as a plain glass panel.)
+/// The busy sample picture, then the piece over it at rest. (Pieces not drawn yet are their
+/// frame as a plain glass panel.) A press or a held finger is the caller's: it sets
+/// `ui.motion.set_touch` and `ui.r.press` before calling. Words are not yet replaced by
+/// `values::LONG` for the controls (their boxes size from their words).
 pub fn draw(ui: &mut crate::ui::Ui, kind: Kind, _scroll_frac: f32, _words: Words) -> Drawn {
+    let theme = ui.theme;
+    ui.motion.set_theme(&theme);
+    page::sample_page(ui.batch, ui.screen.w, ui.screen.h, ui.screen.d);
+    draw_piece(ui, kind)
+}
+
+/// The piece alone, with no page under it (the caller drew one).
+pub fn draw_piece(ui: &mut crate::ui::Ui, kind: Kind) -> Drawn {
     let s = SampleSetup { theme: ui.theme, screen: ui.screen };
-    page::sample_page(ui.batch, s.screen.w, s.screen.h, s.screen.d);
     let (frame, radius) = frame(kind, &s);
-    let (pal, d) = (ui.pal(), ui.d());
-    crate::glass::glass_surface(ui.batch, pal, d, frame, radius, ui.theme.control_fill(), pal.bg, true);
+    match kind {
+        Kind::Button => draw_buttons(ui, &s),
+        Kind::Switch => draw_switches(ui, &s),
+        Kind::Chips => {
+            let row = chips_parts_with(&s, &mut |t, role| crate::controls::label_w(ui, t, role));
+            crate::controls::draw_chips(ui, &row, &values::CHIPS, values::CHIP_CHOSEN);
+        }
+        Kind::Segmented => crate::controls::draw_segmented(ui, &segmented_parts(&s), &values::SEGMENTS, values::SEGMENT_ACTIVE),
+        Kind::Slider => {
+            let slider = crate::controls::Slider { frac: values::SLIDER_FRAC, from_right: false, held: false };
+            crate::controls::draw_slider(ui, slider_parts(&s), &slider);
+        }
+        _ => {
+            let (pal, d) = (ui.pal(), ui.d());
+            crate::glass::glass_surface(ui.batch, pal, d, frame, radius, ui.theme.control_fill(), pal.bg, true);
+        }
+    }
     Drawn { kind, frame, radius, list: None, heading_x: None, rows_x: None, highlight_row: None }
+}
+
+fn draw_buttons(ui: &mut crate::ui::Ui, s: &SampleSetup) {
+    use crate::controls::{capsule, draw_button, draw_capsule_icons, draw_round_button, draw_text_capsule, Button, Glyph};
+    use crate::icons::{Icon, LineIcon};
+    let parts = button_parts_with(s, &mut |t, role| crate::controls::label_w(ui, t, role));
+    for (i, (label, kind, danger, size)) in BUTTON_SPECS.into_iter().enumerate() {
+        draw_button(ui, &Button { label, kind, danger, size }, parts[i]);
+    }
+    let fill = ui.theme.control_fill();
+    let d = s.screen.d;
+    let cap = parts[4];
+    let c = capsule(cap.x + cap.w, cap.y + cap.h * 0.5, values::CAPSULE_BUTTONS, d);
+    let icons = [Glyph::Icon(Icon::Line(LineIcon::Search)), Glyph::Icon(Icon::Line(LineIcon::Filter)), Glyph::More];
+    draw_capsule_icons(ui, &c, &icons, fill);
+    draw_round_button(ui, parts[5], Glyph::Back, fill);
+    draw_text_capsule(ui, parts[6], values::BUTTON_TEXT_CAPSULE, fill);
+}
+
+fn draw_switches(ui: &mut crate::ui::Ui, s: &SampleSetup) {
+    let parts = switch_parts(s);
+    let n = values::SWITCH_ROWS.len();
+    for (i, on) in values::SWITCH_ROWS.into_iter().enumerate() {
+        crate::controls::draw_switch(ui, parts[i], on);
+    }
+    for (i, selected) in values::TICK_ROWS.into_iter().enumerate() {
+        let t = parts[n + i];
+        crate::controls::draw_tick(ui, t.x + t.w * 0.5, t.y + t.h * 0.5, selected);
+    }
 }
 
 #[cfg(test)]

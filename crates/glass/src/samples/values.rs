@@ -20,6 +20,7 @@ pub const TICK_ROWS: [bool; 2] = [true, false];
 
 pub const CHIPS: [&str; 5] = ["All", "Unread", "Today", "Starred", "Longer chip"];
 pub const CHIPS_SCROLL_DP: f32 = 0.0;
+pub const CHIP_CHOSEN: usize = 0;
 
 pub const SEGMENTS: [&str; 3] = ["Day", "Week", "Month"];
 pub const SEGMENT_ACTIVE: usize = 1;

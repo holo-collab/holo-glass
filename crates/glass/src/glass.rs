@@ -258,6 +258,95 @@ pub fn chosen_capsule(pal: &Palette) -> Rgba {
 /// is on the bar and while the mark travels between tabs. `fade` 0..1 takes it away by the
 /// shader's own materialise (the shrunk bar uses it). Otherwise the flat tinted pill it always
 
+/// How a mark looks at rest and what shadow it has there (see `draw_mark`).
+pub struct MarkRest {
+    /// The flat capsule exactly as it is drawn at rest.
+    pub colour: Rgba,
+    /// Its colour darkened toward black by this much (0 none, 1 black), and its strength: what
+    /// the shader needs to be the same capsule at lens amount 0 (the lens's tint is the base).
+    pub dark: f32,
+    pub alpha: f32,
+    /// The lens's share of the blur.
+    pub blur: f32,
+    /// The small shadow the flat capsule has: (strength, down in dp, softness in dp).
+    pub shadow: Option<(f32, f32, f32)>,
+}
+
+/// Under this much lift a mark is drawn as the plain capsule.
+pub const MARK_LIFT_MIN: f32 = 0.003;
+
+/// A mark (a tab bar's chosen capsule, a segmented control's thumb), ONE shape from its resting
+/// capsule (`lift` 0) to the glass lens (`lift` 1): size, body, bend, light edge and shadow all
+/// change a little at a time, nothing is cross-faded.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mark(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect, lift: f32, fade: f32, body: Rgba, rest: &MarkRest) {
+    let round = |r: Rect| r.w.min(r.h) * 0.5;
+    if lift <= MARK_LIFT_MIN {
+        if let Some((a, dy, blur)) = rest.shadow {
+            batch.glow(Rect::new(mark.x, mark.y + dy * d, mark.w, mark.h), Rgba::hex(pal.shadow).with_alpha(a * fade), round(mark), blur * d);
+        }
+        batch.rect(mark, rest.colour, round(mark));
+        return;
+    }
+    let grow = LENS_GROW * lift;
+    let r = Rect::new(mark.x - mark.w * grow * 0.5, mark.y - mark.h * grow * 0.5, mark.w * (1.0 + grow), mark.h * (1.0 + grow));
+    let from = batch.len();
+    mark_shadow(batch, pal, d, r, lift, fade, rest.shadow);
+    batch.glass_mark(r, round(r), body.0, rest.dark, rest.alpha, is_dark(pal), d, LENS_BASE + LENS_THICK * lift, lift, fade, rest.blur);
+    batch.defer(from);
+}
+
+/// The mark's shadow: the flat capsule's own (if it has one) turning into the lens's by `lift`.
+fn mark_shadow(batch: &mut Batch, pal: &Palette, d: f32, r: Rect, lift: f32, fade: f32, flat: Option<(f32, f32, f32)>) {
+    if !pal.round || (pal.shadow_small <= 0.0 && pal.shadow_big <= 0.0) {
+        return;
+    }
+    let lerp = crate::motion::lerp;
+    let (down, soft, a) = holo_glass_draw::glass::shadow(r.h / d, is_dark(pal));
+    let lens_a = a * (1.0 + 0.5 * lift);
+    let (a, down, soft) = match flat {
+        Some((fa, fdy, fsoft)) => (lerp(fa, lens_a, lift), lerp(fdy, down, lift), lerp(fsoft, soft, lift)),
+        None => (lens_a * lift, down, soft),
+    };
+    if a * fade <= 0.002 {
+        return;
+    }
+    batch.glow(Rect::new(r.x, r.y + down * d, r.w, r.h), Rgba::hex(pal.shadow).with_alpha(a * fade), r.w.min(r.h) * 0.5, soft * d);
+}
+
+// ---- Icons that sit in the 44 dp boxes (20 dp drawn) ----
+
+/// The back chevron: two strokes, like the mockup's `M15 5l-7 7 7 7`.
+pub fn draw_back_chevron(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
+    let k = 20.0 * d / 24.0;
+    let w = 1.9 * k;
+    batch.stroke(cx + 3.5 * k, cy - 7.0 * k, cx - 3.5 * k, cy, w, col);
+    batch.stroke(cx - 3.5 * k, cy, cx + 3.5 * k, cy + 7.0 * k, w, col);
+}
+
+/// A cross: two strokes, `M6 6l12 12M18 6L6 18`.
+pub fn draw_cross(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
+    let k = 20.0 * d / 24.0;
+    let w = 1.9 * k;
+    batch.stroke(cx - 6.0 * k, cy - 6.0 * k, cx + 6.0 * k, cy + 6.0 * k, w, col);
+    batch.stroke(cx + 6.0 * k, cy - 6.0 * k, cx - 6.0 * k, cy + 6.0 * k, w, col);
+}
+
+/// Three filled dots (More): radius 1.8 on a 24 grid.
+pub fn draw_dots(batch: &mut Batch, cx: f32, cy: f32, size: f32, col: Rgba) {
+    let k = size / 24.0;
+    for x in [-7.0, 0.0, 7.0] {
+        batch.circle(cx + x * k, cy, 1.8 * k, col);
+    }
+}
+
+/// A check mark, `M5 12.5l4.5 4.5L19 7`, in a square `size` wide.
+pub fn draw_check(batch: &mut Batch, cx: f32, cy: f32, size: f32, width: f32, col: Rgba) {
+    let k = size / 24.0;
+    batch.stroke(cx - 7.0 * k, cy + 0.5 * k, cx - 2.5 * k, cy + 5.0 * k, width, col);
+    batch.stroke(cx - 2.5 * k, cy + 5.0 * k, cx + 7.0 * k, cy - 5.0 * k, width, col);
+}
+
 /// The dim behind a sheet, dialog or menu.
 pub fn draw_scrim(batch: &mut Batch, pal: &Palette, screen: Rect) {
     batch.rect(screen, Rgba::hex(pal.scrim).with_alpha(pal.scrim_alpha), 0.0);

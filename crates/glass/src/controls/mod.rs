@@ -6,6 +6,9 @@ use crate::theme::Theme;
 use crate::ui_parts;
 use holo_glass_draw::Rect;
 
+mod draw;
+pub use draw::*;
+
 pub use crate::glass_parts::{Capsule, Segmented, capsule, round_button, segmented, switch_knob, text_capsule};
 pub use crate::ui_parts::{ButtonKind, ButtonSize};
 
@@ -87,3 +90,5 @@ pub fn slider_value_at(touch: Rect, x: f32, from_right: bool) -> f32 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "wgpu", feature = "samples"))]
+mod draw_tests;

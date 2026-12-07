@@ -514,6 +514,24 @@ pub fn contrast(a: u32, b: u32) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// The reader's and the video player's bars: always dark, whatever the look or theme. The glass
+/// is the boards' `rgba(16,20,26,.82)`; the page shows through it a little. (The slider's knob
+/// lens takes its shadow and light from it.)
+pub const READER: Palette = Palette {
+    glass: 0x101010,
+    glass_alpha: 0.82,
+    glass_ink: READER_INK_SOFT,
+    shadow_big: 0.26,
+    ..MODERN_DARK
+};
+
+/// The light grey of a reader bar's soft words.
+pub const READER_INK_SOFT: u32 = 0xD1D1D6;
+/// The filled part of a slider.
+pub const READER_SLIDER: u32 = 0x0091FF;
+/// The empty part of a slider: white at this strength.
+pub const READER_TRACK_ALPHA: f32 = 0.34;
+
 #[cfg(test)]
 mod tests {
     use super::*;
