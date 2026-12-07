@@ -58,9 +58,9 @@ pub fn sheet_layout(s: &Sheet, screen: &Screen) -> SheetLayout {
     let d = screen.d;
     let lift = if screen.bot_ins > SHEET_LIFT_ABOVE_DP * d { screen.bot_ins } else { 0.0 };
     let row_h = SHEET_ROW_DP * d;
-    let chrome = (gp::SHEET_HEAD_DP + gp::SHEET_FOOT_DP + gp::SHEET_BOTTOM_DP) * d;
-    let room = (screen.h - lift - screen.top_ins - 8.0 * d - chrome).max(0.0);
-    let n = s.rows.len().min((room / row_h).floor() as usize);
+    // Every row is kept: Holo Manga's sheets are as tall as their rows (a long one runs up past
+    // the window's top); only its list part scrolls.
+    let n = s.rows.len();
     let rows_h = n as f32 * row_h;
     let sheet = gp::sheet(screen.w, screen.h - lift, rows_h, d);
     let top = gp::sheet_rows_top(sheet, d);

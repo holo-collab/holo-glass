@@ -28,6 +28,30 @@ fn sheet_rows_and_cancel_are_hit_and_outside_is_none() {
     assert!(sheet_layout(&none, &s).cancel.is_none());
 }
 
+/// Holo Manga's sheets never drop rows and never scroll: the sheet is as tall as its rows
+/// (`gp::sheet`), so a long one runs up past the top of the window. (Only the list part scrolls,
+/// and that is the `lists` piece.) The kit keeps every row, laid out as Holo Manga lays them.
+#[test]
+fn a_sheet_taller_than_the_screen_keeps_every_row_as_holo_manga_does() {
+    let names: Vec<String> = (1..=20).map(|i| format!("Row {i}")).collect();
+    let rows: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+    let sheet = Sheet { title: "Long", rows: &rows, chosen: None, cancel: Some("Cancel") };
+    for size in [Size::Phone, Size::Landscape, Size::Unfolded] {
+        let s = samples::setup(0, size).screen;
+        let d = s.d;
+        let l = sheet_layout(&sheet, &s);
+        assert_eq!(l.rows.len(), 20, "{size:?}: rows dropped");
+        let lift = if s.bot_ins > 32.0 * d { s.bot_ins } else { 0.0 };
+        let want = gp::sheet(s.w, s.h - lift, 20.0 * SHEET_ROW_DP * d, d);
+        assert_eq!(l.sheet, want, "{size:?}: the sheet is gp::sheet over every row");
+        for (i, r) in l.rows.iter().enumerate() {
+            assert_eq!(r.y, gp::sheet_rows_top(want, d) + i as f32 * SHEET_ROW_DP * d, "{size:?}: row {i}");
+            assert_eq!(l.hit(r.x + r.w * 0.5, r.y + r.h * 0.5), Some(SheetHit::Row(i)));
+        }
+        assert_eq!(l.cancel.unwrap(), gp::sheet_cancel(want, 20.0 * SHEET_ROW_DP * d, d));
+    }
+}
+
 #[test]
 fn an_alert_with_one_button_spans_both_places() {
     let s = phone();
