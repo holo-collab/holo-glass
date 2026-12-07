@@ -309,6 +309,22 @@ fn request(a: &mut DemoApp, f: Field) -> Option<FieldRequest> {
 }
 
 #[test]
+fn typing_the_first_letter_keeps_the_keyboard_up() {
+    let mut clock = Clock::new();
+    let mut a = app();
+    go_tab(&mut a, Tab::Fields);
+    clock.settle(&mut a, 2.0);
+    tap_control(&mut a, Control::SearchButton);
+    assert!(clock.settle(&mut a, 2.0));
+    let _ = request(&mut a, Field::Search);
+    // The first letter makes the clear button appear, which moves the line: the
+    // phone's line is placed again, and the keyboard must not be asked to go.
+    a.text_changed(Field::Search, "b");
+    let req = request(&mut a, Field::Search).expect("the line is placed again");
+    assert!(req.show && req.focus, "the keyboard must stay up while typing: {req:?}");
+}
+
+#[test]
 fn typing_reaches_the_search_field_and_the_dialog() {
     let (gl, mut r) = shots::require_gpu();
     let mut clock = Clock::new();

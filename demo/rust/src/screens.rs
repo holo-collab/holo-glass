@@ -333,7 +333,10 @@ fn strip(cx: &mut Cx, m: &Model, top: f32) -> f32 {
     let pal = cx.theme.palette();
     // Rows: Look, Theme (Modern only), then the two switches side by side.
     let rows = if modern { 2.0 } else { 1.0 };
-    let card = Rect::new(SIDE_DP * d, top, w - 2.0 * SIDE_DP * d, (10.0 + rows * (gp::SEG_H_DP + 8.0) + 44.0 + 10.0) * d);
+    // On a narrow phone the two switches do not fit side by side with their words: one per row.
+    let narrow = w < (2.0 * SIDE_DP + 312.0 + 40.0) * d;
+    let switch_rows = if narrow { 2.0 } else { 1.0 };
+    let card = Rect::new(SIDE_DP * d, top, w - 2.0 * SIDE_DP * d, (10.0 + rows * (gp::SEG_H_DP + 8.0) + switch_rows * 44.0 + 10.0) * d);
     if cx.seen(card) {
         if let Some(ui) = cx.ui.as_deref_mut() {
             ui.batch.rect(card, Rgba::hex(pal.card), pal.r_card * d);
@@ -367,10 +370,9 @@ fn strip(cx: &mut Cx, m: &Model, top: f32) -> f32 {
         }
         y += (gp::SEG_H_DP + 8.0) * d;
     }
-    let cy = y + 22.0 * d;
-    let half = (card.w - 24.0 * d) * 0.5;
+    let half = if narrow { card.w - 24.0 * d } else { (card.w - 24.0 * d) * 0.5 };
     for (k, (label, on, ctl)) in [("Frosted glass", m.frosted, Control::Frosted), ("Reduce motion", m.reduce_motion, Control::ReduceMotion)].into_iter().enumerate() {
-        let x0 = card.x + 12.0 * d + k as f32 * half;
+        let (x0, cy) = if narrow { (card.x + 12.0 * d, y + 22.0 * d + k as f32 * 44.0 * d) } else { (card.x + 12.0 * d + k as f32 * half, y + 22.0 * d) };
         let cell = Rect::new(x0, cy - 22.0 * d, half, 44.0 * d);
         cx.row_text(x0 + 4.0 * d, Rect::new(x0, cell.y, half - 70.0 * d, cell.h), label);
         let sw = switch_rect(x0 + half - 6.0 * d, cy, d);

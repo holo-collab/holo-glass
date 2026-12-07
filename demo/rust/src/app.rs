@@ -563,7 +563,7 @@ impl DemoApp {
                 self.pending.push_back(self.search_request(f, true));
             }
             (Some(f), Some(old)) if round4(f) != old || self.search_refocus => {
-                let focus = self.search_refocus;
+                let focus = self.search_refocus || self.search_focus;
                 self.search_sent = Some(round4(f));
                 self.search_refocus = false;
                 self.pending.push_back(self.search_request(f, focus));
