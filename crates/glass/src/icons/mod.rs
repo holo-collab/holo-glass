@@ -1,4 +1,15 @@
-//! The icons' names. Task 9 adds the drawing.
+//! The icons: their names, and their drawing in Classic's and in Modern's manner.
+
+pub(crate) mod filled;
+pub(crate) mod line;
+pub(crate) mod round;
+#[cfg(test)]
+mod filled_icon_tests;
+#[cfg(test)]
+mod icon_style_tests;
+
+use holo_glass_draw::batch::Batch;
+use holo_glass_draw::Rgba;
 
 /// The small icons of the Library's notes, menu, tray and empty page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,3 +96,21 @@ pub enum Icon {
     Line(LineIcon),
     Tab(TabShape),
 }
+
+/// Draws `icon` centred at (`cx`, `cy`), `size` across, in `col`. `round` is Modern's manner: the
+/// rounded drawing where an icon has one, else the Classic one; a tab icon is then the filled
+/// shape of the glass tab bars, and in Classic its outline.
+pub fn draw_icon(batch: &mut Batch, icon: Icon, cx: f32, cy: f32, size: f32, col: Rgba, round: bool) {
+    match icon {
+        Icon::Line(l) => line::draw_line_icon(batch, l, cx, cy, size, col, round),
+        Icon::Tab(t) if round => filled::draw(batch, t, cx, cy, size, col),
+        // Classic's outline icons sit in a box 22 across (its density is the size over 22).
+        Icon::Tab(t) => {
+            let d = size / BAR_ICON_FILLED_DP;
+            line::draw_tab_icon(batch, t, cx, cy - 8.0 * d, d, col, false);
+        }
+    }
+}
+
+/// How wide the phone's bottom bar draws its filled icons.
+pub const BAR_ICON_FILLED_DP: f32 = 26.0;

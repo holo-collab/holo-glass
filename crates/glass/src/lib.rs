@@ -15,5 +15,14 @@ pub mod overlays;
 pub mod screen;
 pub mod ui_parts;
 pub mod icons;
+pub mod glass;
+pub mod text;
+pub mod ui;
+#[cfg(all(test, feature = "wgpu"))]
+pub(crate) mod test_gpu;
+#[cfg(all(test, feature = "wgpu"))]
+mod glass_screen_tests;
+#[cfg(all(test, feature = "wgpu"))]
+mod drawing_tests;
 #[cfg(feature = "samples")]
 pub mod samples;

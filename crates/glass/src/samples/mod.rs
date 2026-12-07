@@ -354,6 +354,37 @@ pub fn frame(kind: Kind, s: &SampleSetup) -> (Rect, f32) {
     }
 }
 
+/// How the words of a sample are chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Words {
+    Normal,
+    /// Every word the caller gives is replaced by `values::LONG`.
+    Long,
+}
+
+/// Where the parts of a drawn sample are, for the tests that compare pictures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drawn {
+    pub kind: Kind,
+    pub frame: Rect,
+    pub radius: f32,
+    pub list: Option<Rect>,
+    pub heading_x: Option<f32>,
+    pub rows_x: Option<f32>,
+    pub highlight_row: Option<Rect>,
+}
+
+/// The busy sample picture, then the piece over it at rest. (Until the pieces are drawn the
+/// piece is its frame as a plain glass panel.)
+pub fn draw(ui: &mut crate::ui::Ui, kind: Kind, _scroll_frac: f32, _words: Words) -> Drawn {
+    let s = SampleSetup { theme: ui.theme, screen: ui.screen };
+    page::sample_page(ui.batch, s.screen.w, s.screen.h, s.screen.d);
+    let (frame, radius) = frame(kind, &s);
+    let (pal, d) = (ui.pal(), ui.d());
+    crate::glass::glass_surface(ui.batch, pal, d, frame, radius, ui.theme.control_fill(), pal.bg, true);
+    Drawn { kind, frame, radius, list: None, heading_x: None, rows_x: None, highlight_row: None }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

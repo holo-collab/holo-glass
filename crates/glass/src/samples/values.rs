@@ -81,3 +81,6 @@ pub const TOAST_TEXT: &str = "Saved to your list";
 pub const TOAST_ACTION: &str = "Undo";
 
 pub const PROGRESS_FRAC: f32 = 0.4;
+
+/// A made-up sentence, 120 characters, for the tests that put too many words in a piece.
+pub const LONG: &str = "Quiet harbour lanterns drift over slow green water while patient boats wait for the morning tide to carry them out today";
