@@ -335,6 +335,20 @@ fn request(a: &mut DemoApp, f: Field) -> Option<FieldRequest> {
 }
 
 #[test]
+fn pieces_of_different_sizes_in_one_row_share_a_centre_line() {
+    let mut a = app();
+    let parts: Vec<Rect> = (0..7).filter_map(|i| a.control_rect(Control::PlainButton(i))).collect();
+    assert!(parts.len() >= 4);
+    let first_row: Vec<&Rect> = parts.iter().filter(|p| (p.y + p.h * 0.5 - (parts[0].y + parts[0].h * 0.5)).abs() < 40.0 * D).collect();
+    assert!(first_row.len() >= 3, "the first row holds several pieces");
+    let c0 = first_row[0].y + first_row[0].h * 0.5;
+    for p in &first_row {
+        assert!((p.y + p.h * 0.5 - c0).abs() < 0.6, "{p:?} is not on the row's centre line {c0}");
+    }
+    assert!(first_row.iter().any(|p| (p.h - first_row[0].h).abs() > 1.0), "the sizes differ on purpose");
+}
+
+#[test]
 fn typing_the_first_letter_keeps_the_keyboard_up() {
     let mut clock = Clock::new();
     let mut a = app();

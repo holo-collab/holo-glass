@@ -385,12 +385,32 @@ fn plain_row(title: &str) -> Row<'_> {
     Row { title, desc: "", lead: NONE, end: End::None }
 }
 
+/// Pieces laid left to right with level tops: each row's pieces are moved to share the row's middle.
+pub fn centre_rows(parts: &mut [Rect]) {
+    let mut i = 0;
+    while i < parts.len() {
+        let top = parts[i].y;
+        let mut j = i;
+        while j < parts.len() && (parts[j].y - top).abs() < 0.5 {
+            j += 1;
+        }
+        let row_h = parts[i..j].iter().map(|p| p.h).fold(0.0, f32::max);
+        for p in &mut parts[i..j] {
+            p.y = top + (row_h - p.h) * 0.5;
+        }
+        i = j;
+    }
+}
+
 fn buttons_tab(cx: &mut Cx, m: &Model, mut y: f32) -> f32 {
     let d = cx.d();
     // The kit's seven button parts, laid left to right and wrapped at the right edge.
     let setup = SampleSetup { theme: cx.theme, screen: Screen { top_ins: y - values::HEADER_DP * d, ..cx.screen } };
     let mut ui_opt = cx.ui.as_deref_mut();
-    let parts = samples::button_parts_with(&setup, &mut |t, role| word_w(ui_opt.as_deref_mut(), d, t, role));
+    let mut parts = samples::button_parts_with(&setup, &mut |t, role| word_w(ui_opt.as_deref_mut(), d, t, role));
+    // The kit's sample lays pieces of different sizes with their tops level (as Holo Manga's
+    // picture does); here pieces in one row share one centre line.
+    centre_rows(&mut parts);
     let mut bottom = y;
     for (i, p) in parts.iter().enumerate() {
         bottom = bottom.max(p.y + p.h);
