@@ -69,7 +69,7 @@ fn text_dialog_rises_above_the_keyboard() {
         let before = text_entry_layout(&entry("Give it a new name."), &s);
         s.keyboard_h = 300.0 * d;
         let t = text_entry_layout(&entry("Give it a new name."), &s);
-        assert!(t.panel.y + t.panel.h <= s.h - 300.0 * d - 16.0 * d + 0.01, "{size:?}: {:?}", t.panel);
+        assert!(t.panel.y + t.panel.h <= s.h - 300.0 * d - 8.0 * d + 0.01, "{size:?}: {:?}", t.panel);
         for r in [t.field, t.cancel, t.ok] {
             assert!(r.y >= 0.0 && r.y + r.h <= s.h - s.keyboard_h, "{size:?}: {r:?}");
         }
@@ -80,6 +80,23 @@ fn text_dialog_rises_above_the_keyboard() {
         assert_eq!(text_entry_hit(&t, t.ok.x + 3.0, t.ok.y + 3.0), Some(TextHit::Go));
         assert_eq!(text_entry_hit(&t, t.panel.x + 3.0, t.panel.y + 3.0), Some(TextHit::Inside));
         assert_eq!(text_entry_hit(&t, t.panel.x - 3.0, t.panel.y + 3.0), None);
+    }
+}
+
+/// Holo Manga's `phone_prompt_rects` keeps 8 dp between the box and the keyboard, not 16.
+#[test]
+fn text_dialog_keeps_holo_mangas_eight_dp_above_the_keyboard() {
+    for size in [Size::Phone, Size::Landscape, Size::Unfolded] {
+        let mut s = samples::setup(0, size).screen;
+        let d = s.d;
+        // A keyboard tall enough that the box has to be pushed up against it: 12 dp more than it.
+        let box_h = text_entry_layout(&entry("Give it a new name."), &s).panel.h;
+        s.keyboard_h = s.h - (box_h + 12.0 * d);
+        let t = text_entry_layout(&entry("Give it a new name."), &s);
+        let foot = t.panel.y + t.panel.h;
+        let want = s.h - s.keyboard_h - 8.0 * d;
+        assert!((foot - want).abs() < 0.01, "{size:?}: foot {foot}, want {want}");
+        assert_eq!(TEXT_DIALOG_GAP_DP, 8.0);
     }
 }
 

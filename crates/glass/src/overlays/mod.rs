@@ -16,7 +16,7 @@ pub const SHEET_ROW_DP: f32 = 60.0;
 /// download sheet), in dp.
 const SHEET_LIFT_ABOVE_DP: f32 = 32.0;
 /// The gap kept between the keyboard (or the status bar) and the text dialog, in dp.
-pub const TEXT_DIALOG_GAP_DP: f32 = 16.0;
+pub const TEXT_DIALOG_GAP_DP: f32 = 8.0;
 /// The gap between a menu and the button it hangs from, and from the limits, in dp.
 pub const MENU_ANCHOR_GAP_DP: f32 = 6.0;
 pub const MENU_EDGE_GAP_DP: f32 = 8.0;
@@ -176,7 +176,7 @@ pub enum TextHit {
 /// The box centred in the room above the keyboard, then moved so it stays under the status bar
 /// (8 dp) and, when the keyboard is up, its foot is `TEXT_DIALOG_GAP_DP` above the keyboard. Where
 /// the room is too small for both the keyboard wins; the box never goes above the window.
-/// (Holo Manga's `phone_prompt_rects`, with the 16 dp gap.)
+/// (Holo Manga's `phone_prompt_rects`, with its 8 dp gap.)
 pub fn text_entry_layout(t: &TextEntry, screen: &Screen) -> TextDialog {
     let d = screen.d;
     let room_dp = (screen.w - 2.0 * gp::DIALOG_SIDE_DP * d).min(gp::TEXT_DIALOG_W_DP * d) / d - 2.0 * gp::DIALOG_PAD_DP;
