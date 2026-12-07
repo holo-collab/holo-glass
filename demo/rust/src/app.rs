@@ -5,10 +5,13 @@ use std::collections::VecDeque;
 
 use crate::screens::{content_top, page, Control, Cx, Model, Tab, LOOK_WORDS, SIZES};
 use holo_glass::bars::{
-    draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, draw_top_bar_scrolled, search_layout, tab_bar_layout, toast_hit, toast_layout, SearchField, SearchHit, TabBar, TabItem, ToastHit, TopBar,
+    draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, draw_top_bar_scrolled, search_layout, tab_bar_layout, toast_hit, toast_layout, SearchField, SearchHit, TabBar, TabItem, Toast, ToastHit, TopBar,
 };
 use holo_glass::frame_clock::FrameClock;
 use holo_glass::glass_parts::{self as gp, HeaderKind, TextDialog};
+use holo_glass::icons::draw_icon;
+use holo_glass::palette::Role;
+use holo_glass::ui_parts::label_baseline;
 use holo_glass::lists::{draw_list, list_layout, List, ListHit, ListLayout, ListPlace};
 use holo_glass::modal::{in_gesture_strip, route, Route};
 use holo_glass::motion::{Channel, Motion};
@@ -123,6 +126,8 @@ struct Touch {
     down_now: bool,
 }
 
+/// Classic's tab strip is this high above the gesture inset (Holo Manga's `tab_bar_height`), in dp.
+const CLASSIC_BAR_DP: f32 = 56.0;
 /// How long a message stays, in seconds of the frame clock.
 const TOAST_SECONDS: f32 = 3.0;
 /// A finger must move this far (dp) before it is a drag and not a tap.
@@ -332,6 +337,11 @@ impl DemoApp {
         self.controls().into_iter().find(|(k, _)| *k == c).map(|(_, r)| r)
     }
 
+    /// Where the message stands now (the words guessed when nothing has been drawn yet).
+    pub fn toast_rect(&self) -> Option<Rect> {
+        self.toast.map(|(action, _)| self.toast_geo.unwrap_or_else(|| self.toast_rects(action, None)).0)
+    }
+
     /// The open piece's shape, as laid out now.
     pub fn modal_rect(&mut self) -> Option<Rect> {
         self.overlay.map(|o| self.overlay_lay(o).shape())
@@ -343,8 +353,40 @@ impl DemoApp {
         self.model.theme()
     }
 
+    /// Where scrolling content stops when scrolled to the end: 16 dp above the bar.
     fn viewport_bottom(&self) -> f32 {
-        tab_bar_layout(Tab::ALL.len(), &self.screen).top() - 12.0 * self.screen.d
+        self.bar_top() - 16.0 * self.screen.d
+    }
+
+    /// The top of the tab bar. As in Holo Manga: Modern's is a floating bar with the page passing
+    /// behind it; Classic's is a solid strip along the foot of the screen.
+    pub fn bar_top(&self) -> f32 {
+        if self.theme().modern() {
+            tab_bar_layout(Tab::ALL.len(), &self.screen).top()
+        } else {
+            self.screen.h - self.screen.bot_ins - CLASSIC_BAR_DP * self.screen.d
+        }
+    }
+
+    /// One tab's cell in the bar, for taps.
+    pub fn tab_cell(&self, i: usize) -> Rect {
+        if self.theme().modern() {
+            gp::bar_item(tab_bar_layout(Tab::ALL.len(), &self.screen).bar, i, Tab::ALL.len(), self.screen.d)
+        } else {
+            let w = self.screen.w / Tab::ALL.len() as f32;
+            let top = self.bar_top();
+            Rect::new(i as f32 * w, top, w, self.screen.h - top)
+        }
+    }
+
+    fn tab_at(&self, x: f32, y: f32) -> Option<usize> {
+        if self.theme().modern() {
+            tab_bar_layout(Tab::ALL.len(), &self.screen).hit(x, y, self.screen.d)
+        } else if y >= self.bar_top() {
+            Some(((x / (self.screen.w / Tab::ALL.len() as f32)) as usize).min(Tab::ALL.len() - 1))
+        } else {
+            None
+        }
     }
 
     fn max_scroll(&self) -> f32 {
@@ -404,7 +446,7 @@ impl DemoApp {
             }
             Overlay::Menu => {
                 let items = samples::menu_items();
-                let bar_top = tab_bar_layout(Tab::ALL.len(), &s).top();
+                let bar_top = self.bar_top();
                 Lay::Menu(menu_layout(&Menu { items: &items }, anchor, values::MENU_W_DP * s.d, &s, Some(bar_top)))
             }
         }
@@ -622,12 +664,11 @@ impl DemoApp {
                 return if h == SearchHit::Button { Target::Page(Control::SearchButton) } else { Target::Search(h) };
             }
         }
-        let bar = tab_bar_layout(Tab::ALL.len(), &self.screen);
-        if let Some(i) = bar.hit(x, y, d) {
+        if let Some(i) = self.tab_at(x, y) {
             return Target::Tab(i);
         }
         // The page: only what shows between the header and the tab bar.
-        let (top, bottom) = (content_top(&self.screen) - 8.0 * d, bar.top());
+        let (top, bottom) = (content_top(&self.screen) - 8.0 * d, self.bar_top());
         if y >= top && y < bottom {
             self.ensure_hits();
             if let Some((c, _)) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)) {
@@ -642,7 +683,7 @@ impl DemoApp {
         let d = self.screen.d;
         let spec = samples::toast_spec(action);
         let (tw, aw) = measured.unwrap_or((values::TOAST_TEXT.chars().count() as f32 * 7.0 * d, values::TOAST_ACTION.chars().count() as f32 * 7.0 * d));
-        toast_layout(&spec, &self.screen, Some(tab_bar_layout(Tab::ALL.len(), &self.screen).top()), tw, aw)
+        toast_layout(&spec, &self.screen, Some(self.bar_top() - 4.0 * self.screen.d), tw, aw)
     }
 
     pub fn touch(&mut self, kind: TouchKind, x: f32, y: f32) {
@@ -956,8 +997,29 @@ impl DemoApp {
         let screen = self.screen;
         let native = self.native_text;
         let top = content_top(&screen) - scroll;
+        // Modern: the busy picture is the page, scrolling behind every piece (it starts under the
+        // header). Classic is flat and keeps its plain page.
+        if theme.modern() {
+            let y0 = content_top(&screen) - 8.0 * d - scroll;
+            for k in 0..8 {
+                let ty = y0 + k as f32 * h;
+                if ty >= h {
+                    break;
+                }
+                if ty + h > 0.0 {
+                    let from = batch.len();
+                    holo_glass::samples::page::sample_page(batch, w, h, d);
+                    let to = batch.len();
+                    batch.map_range(from, to, |mut i| {
+                        i.rect[1] += ty;
+                        i
+                    });
+                }
+            }
+        }
         let phase = self.phase;
         let mut toast_geo = self.toast_geo;
+        let bar_top = self.bar_top();
         let open_lay = self.shown.map(|o| (o, self.overlay_lay(o)));
         let (hits, bottom) = {
             let mut ui = Ui { gl, r: &mut *r, batch: &mut *batch, theme, screen, motion: &mut self.motion };
@@ -982,18 +1044,25 @@ impl DemoApp {
                 draw_top_bar_scrolled(&mut ui, &head, &hl);
             }
             let items: Vec<TabItem> = Tab::ALL.iter().map(|t| TabItem { label: t.bar_label(!theme.modern()), icon: t.icon() }).collect();
-            let bar = tab_bar_layout(items.len(), &screen);
-            draw_tab_bar(&mut ui, &TabBar { items: &items, chosen: tab.index() }, &bar);
+            if theme.modern() {
+                draw_tab_bar(&mut ui, &TabBar { items: &items, chosen: tab.index() }, &tab_bar_layout(items.len(), &screen));
+            } else {
+                draw_classic_bar(&mut ui, bar_top, tab);
+            }
             // A message, above the tab bar.
             if let Some(action) = self.toast_shown {
                 let spec = samples::toast_spec(action);
                 let em = holo_glass::palette::Role::Chip;
                 let tw = holo_glass::controls::label_w(&mut ui, spec.text, em);
                 let aw = holo_glass::controls::label_w(&mut ui, spec.action.unwrap_or(""), em);
-                let (pill, act) = toast_layout(&spec, &screen, Some(bar.top()), tw, aw);
+                let (pill, act) = toast_layout(&spec, &screen, Some(bar_top - 4.0 * d), tw, aw);
                 toast_geo = Some((pill, act));
                 let form = ui.motion.form(Channel::Toast);
-                draw_toast(&mut ui, &spec, pill, act, form);
+                if theme.modern() {
+                    draw_toast(&mut ui, &spec, pill, act, form);
+                } else {
+                    draw_classic_toast(&mut ui, &spec, pill, act, form);
+                }
             }
             // What is open over everything.
             if let Some((o, lay)) = open_lay {
@@ -1035,5 +1104,49 @@ fn draw_overlay(ui: &mut Ui, model: &Model, list_scroll: f32, native: bool, o: O
             let items = samples::menu_items();
             draw_menu(ui, &Menu { items: &items }, &l, form);
         }
+    }
+}
+
+/// Classic's tab strip, as Holo Manga draws it: a solid strip to the foot of the screen with a
+/// line along its top, the chosen tab marked by a 2 dp accent line, icons and words in the accent
+/// (chosen) or grey.
+fn draw_classic_bar(ui: &mut Ui, top: f32, tab: Tab) {
+    let (pal, d) = (ui.pal(), ui.d());
+    let (w, h) = (ui.screen.w, ui.screen.h);
+    ui.batch.rect(Rect::new(0.0, top, w, h - top), Rgba::hex(pal.bar), 0.0);
+    ui.batch.rect(Rect::new(0.0, top, w, d), Rgba::hex(pal.div), 0.0);
+    let tw = w / Tab::ALL.len() as f32;
+    let em = pal.px(Role::NavLabel, d);
+    for (i, t) in Tab::ALL.iter().enumerate() {
+        let (x0, active) = (i as f32 * tw, *t == tab);
+        let cx = x0 + tw * 0.5;
+        if active {
+            ui.batch.rect(Rect::new(x0, top, tw, 2.0 * d), Rgba::hex(pal.accent), 0.0);
+        }
+        let col = Rgba::hex(if active { pal.accent } else { pal.sub });
+        draw_icon(ui.batch, t.icon(), cx, top + 20.0 * d, 22.0 * d, col, false);
+        let label = t.bar_label(true);
+        let lw = ui.r.measure(label, em, tw - 4.0 * d, pal.weight(Role::NavLabel));
+        ui.r.text(ui.gl, ui.batch, label, x0 + (tw - lw) * 0.5, top + 47.0 * d, em, tw - 4.0 * d, col, pal.weight(Role::NavLabel));
+    }
+}
+
+/// Classic's message, as Holo Manga draws it: a square box in the toast colour with an accent
+/// outline, the words inside and, when there is a button, its word in the accent behind a thin
+/// divider. Appears whole.
+fn draw_classic_toast(ui: &mut Ui, t: &Toast, pill: Rect, action: Option<Rect>, form: f32) {
+    if form <= 0.003 {
+        return;
+    }
+    let (pal, d) = (ui.pal(), ui.d());
+    ui.batch.rect(pill, Rgba::hex(pal.toast).with_alpha(0.95), 0.0);
+    ui.batch.outline(pill, Rgba::hex(pal.accent), 0.0, d);
+    let em = pal.px(Role::Chip, d);
+    let stop = action.map_or(pill.x + pill.w - 14.0 * d, |a| a.x - 8.0 * d);
+    ui.r.text(ui.gl, ui.batch, t.text, pill.x + 14.0 * d, label_baseline(pill.y, pill.h, em), em, (stop - pill.x - 14.0 * d).max(8.0), Rgba::hex(pal.text), pal.weight(Role::Chip));
+    if let (Some(a), Some(label)) = (action, t.action) {
+        ui.batch.line(a.x, a.y + 4.0 * d, a.x, a.y + a.h - 4.0 * d, d, Rgba::hex(pal.accent).with_alpha(0.5));
+        let w = ui.r.measure(label, em, a.w, pal.weight(Role::Button));
+        ui.r.text(ui.gl, ui.batch, label, a.x + (a.w - w) * 0.5, label_baseline(a.y, a.h, em), em, a.w, Rgba::hex(pal.accent), pal.weight(Role::Button));
     }
 }

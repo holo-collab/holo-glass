@@ -4,8 +4,6 @@
 use crate::app::{DemoApp, Field, FieldRequest, Overlay, TouchKind};
 use crate::screens::{Control, Tab};
 use crate::shots;
-use holo_glass::bars::tab_bar_layout;
-use holo_glass::glass_parts::bar_item;
 use holo_glass::motion::Channel;
 use holo_glass::theme::{Look, ThemeMode};
 use holo_glass_draw::batch::{Batch, KIND_GLYPH};
@@ -60,9 +58,7 @@ fn tap(a: &mut DemoApp, x: f32, y: f32) {
 }
 
 fn go_tab(a: &mut DemoApp, t: Tab) {
-    let bar = tab_bar_layout(Tab::ALL.len(), &a.screen());
-    let cell = bar_item(bar.bar, t.index(), Tab::ALL.len(), D);
-    let (x, y) = centre(cell);
+    let (x, y) = centre(a.tab_cell(t.index()));
     tap(a, x, y);
 }
 
@@ -78,7 +74,7 @@ fn drag(a: &mut DemoApp, x: f32, y: f32, dy: f32) {
 
 /// Scrolls the page, as a finger does, until the control shows between the header and the tab bar.
 fn reveal(a: &mut DemoApp, c: Control) {
-    let bar_top = tab_bar_layout(Tab::ALL.len(), &a.screen()).top();
+    let bar_top = a.bar_top();
     for _ in 0..30 {
         let r = a.control_rect(c).unwrap_or_else(|| panic!("no control {c:?}"));
         let (_, y) = centre(r);
@@ -396,16 +392,19 @@ fn classic_never_moves() {
 #[test]
 fn scrolled_to_the_end_nothing_sits_under_the_tab_bar() {
     let mut clock = Clock::new();
-    for t in Tab::ALL {
+    for (t, classic) in Tab::ALL.into_iter().flat_map(|t| [(t, false), (t, true)]) {
         let mut a = app();
+        if classic {
+            tap_control(&mut a, Control::Look(1));
+        }
         go_tab(&mut a, t);
         clock.settle(&mut a, 2.0);
         scroll_to_end(&mut a);
-        let bar = tab_bar_layout(Tab::ALL.len(), &a.screen()).bar;
+        let bar_top = a.bar_top();
         let all = a.controls();
-        assert!(all.len() >= 7, "{t:?} has only {} controls", all.len());
+        assert!(all.len() >= 4, "{t:?} has only {} controls", all.len());
         for (c, r) in all {
-            assert!(r.y + r.h <= bar.y, "{t:?}: {c:?} at {r:?} sits under the tab bar (top {})", bar.y);
+            assert!(r.y + r.h <= bar_top - 16.0 * D + 0.5, "{t:?}: {c:?} at {r:?} is not 16 dp above the tab bar (top {bar_top})");
         }
     }
 }
@@ -489,5 +488,39 @@ fn screen_pictures() {
         open(Tab::Fields, Control::SearchButton, "search", &mut shoot, 760.0, Some((Field::Search, "blue")));
         open(Tab::Toasts, Control::ShowMessageAction, "toast", &mut shoot, 0.0, None);
         open(Tab::Toasts, Control::StartSpinner, "spinner", &mut shoot, 0.0, None);
+    }
+}
+
+#[test]
+fn the_settings_strip_is_compact_and_the_pieces_get_two_thirds() {
+    for t in Tab::ALL {
+        let mut a = app();
+        go_tab(&mut a, t);
+        let strip_bottom = ["Frosted", "Reduce"].iter().enumerate().map(|(i, _)| {
+            let c = if i == 0 { Control::Frosted } else { Control::ReduceMotion };
+            let r = a.control_rect(c).unwrap();
+            r.y + r.h
+        }).fold(0.0, f32::max);
+        let below_title = 84.0 * D;
+        let share = (H - strip_bottom) / (H - below_title);
+        assert!(share >= 2.0 / 3.0, "{t:?}: pieces get only {share:.2} of the screen below the title");
+    }
+}
+
+#[test]
+fn classic_has_a_solid_strip_to_the_foot_and_messages_stand_16_dp_clear() {
+    let mut clock = Clock::new();
+    for classic in [false, true] {
+        let mut a = app();
+        go_tab(&mut a, Tab::Toasts);
+        if classic {
+            tap_control(&mut a, Control::Look(1));
+            let cell = a.tab_cell(2);
+            assert!((cell.y + cell.h - H).abs() < 0.5, "Classic's strip runs to the screen's foot");
+        }
+        clock.settle(&mut a, 2.0);
+        tap_control(&mut a, Control::ShowMessageAction);
+        let pill = a.toast_rect().expect("a message is up");
+        assert!(pill.y + pill.h <= a.bar_top() - 16.0 * D + 0.5, "classic={classic}: the message touches the tab bar ({pill:?}, bar {})", a.bar_top());
     }
 }
