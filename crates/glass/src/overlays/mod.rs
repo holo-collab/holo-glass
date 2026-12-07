@@ -10,7 +10,7 @@ use holo_glass_draw::Rect;
 mod draw;
 pub mod grow;
 pub mod overlay_motion;
-pub use draw::{draw_alert, draw_menu, draw_sheet, draw_text_entry};
+pub use draw::{draw_alert, draw_menu, draw_sheet, draw_sheet_with, draw_text_entry};
 
 #[cfg(test)]
 mod tests;

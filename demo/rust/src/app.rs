@@ -3,20 +3,21 @@
 
 use std::collections::VecDeque;
 
-use crate::screens::{content_top, page, Control, Cx, Model, Tab, LOOK_WORDS, SIZES};
+use crate::screens::{content_top, display_controls, display_rows, draw_display_controls, page, Control, Cx, Model, Tab, SIZES};
 use holo_glass::bars::{
     draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, draw_top_bar_scrolled, search_layout, tab_bar_layout, toast_hit, toast_layout, SearchField, SearchHit, TabBar, TabItem, Toast, ToastHit, TopBar,
 };
 use holo_glass::frame_clock::FrameClock;
 use holo_glass::glass_parts::{self as gp, HeaderKind, TextDialog};
-use holo_glass::icons::draw_icon;
+use holo_glass::controls::{capsule, draw_capsule_icons, Glyph};
+use holo_glass::icons::{draw_icon, Icon, LineIcon};
 use holo_glass::palette::Role;
 use holo_glass::ui_parts::label_baseline;
 use holo_glass::lists::{draw_list, list_layout, List, ListHit, ListLayout, ListPlace};
 use holo_glass::modal::{in_gesture_strip, route, Route};
 use holo_glass::motion::{Channel, Motion};
 use holo_glass::overlays::{
-    alert_layout, draw_alert, draw_menu, draw_sheet, draw_text_entry, menu_layout, sheet_layout, text_entry_hit, text_entry_layout, Alert, AlertHit, AlertLayout, Menu, MenuHit, MenuLayout, Sheet, SheetHit, SheetLayout,
+    alert_layout, draw_alert, draw_menu, draw_sheet_with, draw_text_entry, menu_layout, sheet_layout, text_entry_hit, text_entry_layout, Alert, AlertHit, AlertLayout, Menu, MenuHit, MenuLayout, Sheet, SheetHit, SheetLayout,
     TextEntry, TextHit,
 };
 use holo_glass::samples::{self, values};
@@ -59,6 +60,7 @@ pub struct FieldRequest {
 /// What opens over the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlay {
+    Display,
     Sheet,
     Alert,
     Notice,
@@ -116,6 +118,8 @@ enum Drag {
     Page,
     List,
     Slider,
+    /// A drag that began in the system's Back-gesture strip: the system's, not the page's.
+    Edge,
 }
 
 struct Touch {
@@ -124,6 +128,7 @@ struct Touch {
     last_y: f32,
     drag: Drag,
     down_now: bool,
+    edge: bool,
 }
 
 /// Classic's tab strip is this high above the gesture inset (Holo Manga's `tab_bar_height`), in dp.
@@ -183,6 +188,12 @@ fn text_spec<'a>(text: &'a str, hint: &'a str) -> TextEntry<'a> {
     TextEntry { title: values::TEXT_TITLE, message: values::TEXT_MESSAGE, text, hint, error: false, cancel: values::TEXT_CANCEL, go: values::TEXT_GO }
 }
 
+fn display_spec(modern: bool) -> Sheet<'static> {
+    let rows: &'static [&'static str] = if modern { &["Look", "Theme", "Frosted glass", "Reduce motion"] } else { &["Look", "Frosted glass", "Reduce motion"] };
+    debug_assert_eq!(rows.len(), display_rows(modern).len());
+    Sheet { title: "Display", rows, chosen: None, cancel: Some("Done") }
+}
+
 fn sheet_spec(chosen: usize) -> Sheet<'static> {
     Sheet { title: values::SHEET_TITLE, rows: &values::SHEET_ROWS, chosen: Some(chosen), cancel: Some(values::SHEET_CANCEL) }
 }
@@ -210,7 +221,7 @@ impl DemoApp {
             phase: 0.0,
             redraw: true,
             draw_wanted: false,
-            touch: Touch { target: Target::Nothing, down: (0.0, 0.0), last_y: 0.0, drag: Drag::None, down_now: false },
+            touch: Touch { target: Target::Nothing, down: (0.0, 0.0), last_y: 0.0, drag: Drag::None, down_now: false, edge: false },
             press_at: (0.0, 0.0),
             hits: Vec::new(),
             hits_stale: true,
@@ -327,6 +338,12 @@ impl DemoApp {
     pub fn controls(&mut self) -> Vec<(Control, Rect)> {
         self.ensure_hits();
         let mut out = self.hits.clone();
+        out.push((Control::Display, self.gear_rect()));
+        if self.overlay == Some(Overlay::Display) {
+            if let Lay::Sheet(l) = self.overlay_lay(Overlay::Display) {
+                out.extend(display_controls(&l.rows, self.model.look == Look::Modern, self.screen.d));
+            }
+        }
         if self.model.tab == Tab::Fields {
             out.push((Control::SearchButton, search_layout(&self.screen, false, 0.0).button));
         }
@@ -430,6 +447,7 @@ impl DemoApp {
     fn overlay_layout(&self, o: Overlay, anchor: Rect) -> Lay {
         let s = self.screen;
         match o {
+            Overlay::Display => Lay::Sheet(sheet_layout(&display_spec(self.model.look == Look::Modern), &s)),
             Overlay::Sheet => Lay::Sheet(sheet_layout(&sheet_spec(self.model.sheet_choice), &s)),
             Overlay::Alert | Overlay::Notice => Lay::Alert(alert_layout(&alert_spec(o), &s)),
             Overlay::Rename => Lay::Text(text_entry_layout(&text_spec("", values::TEXT_HINT), &s)),
@@ -641,6 +659,12 @@ impl DemoApp {
             if route(Some(lay.shape()), x, y) == Route::Close {
                 return Target::OutsideClose;
             }
+            if let (Overlay::Display, Lay::Sheet(l)) = (o, &lay) {
+                let controls = display_controls(&l.rows, self.model.look == Look::Modern, d);
+                if let Some((c, _)) = controls.iter().find(|(_, r)| r.contains(x, y)) {
+                    return Target::Page(*c);
+                }
+            }
             return match &lay {
                 Lay::Sheet(l) => l.hit(x, y).map_or(Target::Nothing, Target::Sheet),
                 Lay::Alert(l) => l.hit(x, y).map_or(Target::Nothing, Target::Alert),
@@ -649,14 +673,16 @@ impl DemoApp {
                 Lay::Menu(l) => l.hit(x, y).map_or(Target::Nothing, Target::Menu),
             };
         }
-        if in_gesture_strip(x, self.screen.w, self.gesture, d) {
-            return Target::Nothing;
-        }
+        // A plain tap in the system's gesture strip works (as in Holo Manga): the system only takes a
+        // swipe that starts there, and then cancels the touch.
         if self.toast.is_some() {
             let (pill, action) = self.toast_geo.unwrap_or_else(|| self.toast_rects(self.toast.map_or(false, |t| t.0), None));
             if let Some(h) = toast_hit(&pill, action, x, y) {
                 return Target::Toast(h);
             }
+        }
+        if !self.model.search_open && self.gear_rect().contains(x, y) {
+            return Target::Page(Control::Display);
         }
         if self.model.tab == Tab::Fields {
             let l = search_layout(&self.screen, !self.model.search_text.is_empty(), 0.0);
@@ -678,6 +704,14 @@ impl DemoApp {
         Target::Nothing
     }
 
+    /// The round gear button at the right of the title bar (on Fields, left of the magnifier).
+    pub fn gear_rect(&self) -> Rect {
+        let d = self.screen.d;
+        let cy = gp::header_cy(self.screen.top_ins, d);
+        let right = if self.model.tab == Tab::Fields { search_layout(&self.screen, false, 0.0).button.x - 8.0 * d } else { self.screen.w - gp::SIDE_DP * d };
+        capsule(right, cy, 1, d).rect
+    }
+
     /// Where the message and its action go (the words measured, when the drawing did it).
     fn toast_rects(&self, action: bool, measured: Option<(f32, f32)>) -> (Rect, Option<Rect>) {
         let d = self.screen.d;
@@ -691,9 +725,10 @@ impl DemoApp {
         match kind {
             TouchKind::Down => {
                 let target = self.target_at(x, y);
-                self.touch = Touch { target, down: (x, y), last_y: y, drag: Drag::None, down_now: true };
+                let edge = in_gesture_strip(x, self.screen.w, self.gesture, d);
+                self.touch = Touch { target, down: (x, y), last_y: y, drag: Drag::None, down_now: true, edge };
                 if let Target::Page(c) = target {
-                    if c == Control::Slider {
+                    if c == Control::Slider && !edge {
                         self.set_slider(x);
                         self.touch.drag = Drag::Slider;
                     }
@@ -717,6 +752,7 @@ impl DemoApp {
                             self.motion.press(false, false);
                             self.motion.set_touch(None);
                             self.touch.drag = match (self.overlay, self.touch.target) {
+                                _ if self.touch.edge => Drag::Edge,
                                 (None, Target::Tab(_) | Target::Toast(_) | Target::Search(_)) => Drag::None,
                                 (None, _) => Drag::Page,
                                 (Some(Overlay::List), Target::List(_)) => Drag::List,
@@ -831,6 +867,7 @@ impl DemoApp {
                 self.redraw = true;
             }
             Target::OutsideClose => self.close_overlay(),
+            Target::Sheet(SheetHit::Row(_)) if self.overlay == Some(Overlay::Display) => {}
             Target::Sheet(SheetHit::Row(i)) => {
                 self.model.sheet_choice = i;
                 self.model.result = format!("Sorted by: {}", values::SHEET_ROWS[i]);
@@ -893,6 +930,7 @@ impl DemoApp {
                 m.mode = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark][i.min(2)];
                 self.retheme();
             }
+            Control::Display => self.open_overlay(Overlay::Display),
             Control::Frosted => {
                 m.frosted = !m.frosted;
                 self.retheme();
@@ -926,7 +964,6 @@ impl DemoApp {
             Control::StopSpinner => m.spinner = false,
         }
         self.relayout();
-        let _ = LOOK_WORDS;
     }
 
     // ---- frames ----
@@ -1020,6 +1057,7 @@ impl DemoApp {
         let phase = self.phase;
         let mut toast_geo = self.toast_geo;
         let bar_top = self.bar_top();
+        let gear = self.gear_rect();
         let open_lay = self.shown.map(|o| (o, self.overlay_lay(o)));
         let (hits, bottom) = {
             let mut ui = Ui { gl, r: &mut *r, batch: &mut *batch, theme, screen, motion: &mut self.motion };
@@ -1042,6 +1080,13 @@ impl DemoApp {
                 draw_top_bar(&mut ui, &head, &hl);
             } else {
                 draw_top_bar_scrolled(&mut ui, &head, &hl);
+            }
+            // The gear at the right of the title bar (it goes while the search field is open).
+            if !(tab == Tab::Fields && grow >= 0.05) {
+                let cap = capsule(gear.x + gear.w, gp::header_cy(screen.top_ins, d), 1, d);
+                let fill = ui.theme.control_fill();
+                ui.batch.mark_controls();
+                draw_capsule_icons(&mut ui, &cap, &[Glyph::Icon(Icon::Line(LineIcon::Gear))], fill);
             }
             let items: Vec<TabItem> = Tab::ALL.iter().map(|t| TabItem { label: t.bar_label(!theme.modern()), icon: t.icon() }).collect();
             if theme.modern() {
@@ -1083,7 +1128,11 @@ impl DemoApp {
 fn draw_overlay(ui: &mut Ui, model: &Model, list_scroll: f32, native: bool, o: Overlay, lay: Lay) {
     let form = ui.motion.form(o.channel());
     match lay {
-        Lay::Sheet(l) => draw_sheet(ui, &sheet_spec(model.sheet_choice), &l, form),
+        Lay::Sheet(l) if o == Overlay::Display => {
+            let modern = model.look == Look::Modern;
+            draw_sheet_with(ui, &display_spec(modern), &l, form, |ui| draw_display_controls(ui, &l.rows, model));
+        }
+        Lay::Sheet(l) => draw_sheet_with(ui, &sheet_spec(model.sheet_choice), &l, form, |_| {}),
         Lay::Alert(l) => draw_alert(ui, &alert_spec(o), &l, form),
         Lay::Text(l) => {
             let (text, hint) = if native { ("", "") } else { (model.rename_text.as_str(), values::TEXT_HINT) };

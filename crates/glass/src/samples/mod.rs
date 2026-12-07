@@ -121,19 +121,28 @@ fn button_parts_for(s: &SampleSetup, measure: Measure, words: Words) -> Vec<Rect
     makers.push(Box::new(move |r, cy| capsule(r, cy, values::CAPSULE_BUTTONS, d).rect));
     makers.push(Box::new(move |r, cy| round_button(r - 44.0 * d, cy, d)));
     makers.push(Box::new(move |r, cy| text_capsule(r, cy, tw, d)));
+    // Pieces of different sizes in one row share one centre line (the row's middle).
+    let probes: Vec<Rect> = makers.iter().map(|make| make(0.0, 0.0)).collect();
+    let mut out = vec![Rect::default(); makers.len()];
     let (mut x, mut y, mut row_h) = (left, top, 0.0f32);
-    let mut out = Vec::new();
-    for make in &makers {
-        let probe = make(0.0, 0.0);
+    let mut row: Vec<(usize, f32)> = Vec::new();
+    let place = |row: &mut Vec<(usize, f32)>, y: f32, row_h: f32, out: &mut Vec<Rect>| {
+        for (i, right_edge) in row.drain(..) {
+            out[i] = makers[i](right_edge, y + row_h * 0.5);
+        }
+    };
+    for (i, probe) in probes.iter().enumerate() {
         if x > left && x + probe.w > right {
+            place(&mut row, y, row_h, &mut out);
             x = left;
             y += row_h + gap;
             row_h = 0.0;
         }
-        out.push(make(x + probe.w, y + probe.h * 0.5));
+        row.push((i, x + probe.w));
         x += probe.w + gap;
         row_h = row_h.max(probe.h);
     }
+    place(&mut row, y, row_h, &mut out);
     out
 }
 
@@ -733,6 +742,27 @@ fn draw_switches(ui: &mut crate::ui::Ui, s: &SampleSetup) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pieces of different sizes in one row of the button sample share one centre line.
+    #[test]
+    fn button_parts_in_one_row_share_a_centre_line() {
+        for variant in [0, 3] {
+            for size in Size::ALL {
+                let s = setup(variant, size);
+                let parts = button_parts(&s);
+                let mut rows = 0;
+                for (a, b) in parts.iter().zip(parts.iter().skip(1)) {
+                    // Same row when the next one starts to the right of this one's start.
+                    if b.x > a.x {
+                        let (ca, cb) = (a.y + a.h * 0.5, b.y + b.h * 0.5);
+                        assert!((ca - cb).abs() < 0.6, "{a:?} and {b:?} sit on different centre lines");
+                        rows += 1;
+                    }
+                }
+                assert!(rows >= 3, "the sample has pieces side by side");
+            }
+        }
+    }
 
     #[test]
     fn only_glass_over_content_sits_on_the_busy_picture() {

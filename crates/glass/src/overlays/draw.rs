@@ -44,6 +44,12 @@ fn draw_secondary_button(ui: &mut Ui, rect: Rect, label: &str) {
 /// The dim, the glass with its grab handle, the title, the rows (the chosen one ticked) and the
 /// Cancel button, rising from the bottom (or fading, with Reduce motion) as `form` goes from 0 to 1.
 pub fn draw_sheet(ui: &mut Ui, s: &Sheet, l: &SheetLayout, form: f32) {
+    draw_sheet_with(ui, s, l, form, |_| {});
+}
+
+/// `draw_sheet`, and `extra` draws more into the sheet (a control at the end of a row, say) before
+/// the sheet's motion is applied, so it rises, fades and leaves with the sheet.
+pub fn draw_sheet_with(ui: &mut Ui, s: &Sheet, l: &SheetLayout, form: f32, extra: impl FnOnce(&mut Ui)) {
     if form <= 0.003 {
         return;
     }
@@ -71,6 +77,7 @@ pub fn draw_sheet(ui: &mut Ui, s: &Sheet, l: &SheetLayout, form: f32) {
     if let (Some(c), Some(label)) = (l.cancel, s.cancel) {
         draw_button(ui, &Button { label, kind: ButtonKind::Quiet, danger: false, size: ButtonSize::Main }, c);
     }
+    extra(ui);
     if moves(ui) {
         overlay_motion::finish(ui.batch, from, form, &ui.screen, ui.motion.reduced, false);
     }

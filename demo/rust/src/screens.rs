@@ -68,13 +68,13 @@ use holo_glass::samples::{self, values, SampleSetup};
 use holo_glass::screen::Screen;
 use holo_glass::theme::{Look, Theme, ThemeMode};
 use holo_glass::ui::Ui;
-use holo_glass::ui_parts::label_baseline;
 use holo_glass_draw::{Rect, Rgba};
 
 /// Everything a person can touch on a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
-    // The settings strip, on every screen.
+    // The Display sheet's settings (opened from the gear in the title bar).
+    Display,
     Look(usize),
     Theme(usize),
     Frosted,
@@ -110,7 +110,7 @@ impl Control {
     pub fn is_glass(self) -> bool {
         matches!(
             self,
-            Control::PlainButton(_) | Control::OpenList | Control::OpenSheet | Control::OpenAlert | Control::OneButtonAlert | Control::Rename | Control::Capsule(_) | Control::MenuButton | Control::SearchButton | Control::ShowMessage | Control::ShowMessageAction | Control::StartSpinner | Control::StopSpinner
+            Control::Display | Control::PlainButton(_) | Control::OpenList | Control::OpenSheet | Control::OpenAlert | Control::OneButtonAlert | Control::Rename | Control::Capsule(_) | Control::MenuButton | Control::SearchButton | Control::ShowMessage | Control::ShowMessageAction | Control::StartSpinner | Control::StopSpinner
         )
     }
 }
@@ -271,18 +271,6 @@ impl<'a, 'b> Cx<'a, 'b> {
         rect
     }
 
-    /// Words on the page's text line, vertically centred in a row.
-    fn row_text(&mut self, x: f32, row: Rect, text: &str) {
-        if !self.seen(row) {
-            return;
-        }
-        if let Some(ui) = self.ui.as_deref_mut() {
-            let (pal, d) = (ui.pal(), ui.d());
-            let em = pal.px(Role::Chip, d);
-            ui.r.text(ui.gl, ui.batch, text, x, label_baseline(row.y, row.h, em), em, row.w, Rgba::hex(pal.text), pal.weight(Role::Chip));
-        }
-    }
-
     /// A kit card of rows (words on a card, never loose on the picture); its layout.
     fn card(&mut self, y: f32, rows: &[Row]) -> holo_glass::lists::CardLayout {
         let d = self.d();
@@ -308,9 +296,7 @@ pub fn content_top(screen: &Screen) -> f32 {
 /// Lays out (and draws) a page whose first piece starts at `top` (the scroll already taken off).
 /// Returns where its last piece ends. The busy picture behind it is the app's (drawn first).
 pub fn page(cx: &mut Cx, m: &Model, top: f32) -> f32 {
-    let d = cx.d();
-    let mut y = strip(cx, m, top);
-    y += SIDE_DP * d;
+    let y = top;
     let bottom = match m.tab {
         Tab::Buttons => buttons_tab(cx, m, y),
         Tab::Lists => lists_tab(cx, m, y),
@@ -324,66 +310,73 @@ pub fn page(cx: &mut Cx, m: &Model, top: f32) -> f32 {
     bottom.max(top + cx.screen.h * 1.3)
 }
 
-/// The settings strip, compact, on a card: Look and Theme (Modern only) as small segmented
-/// controls on one row, Frosted glass and Reduce motion as small switches on the next.
-fn strip(cx: &mut Cx, m: &Model, top: f32) -> f32 {
-    let d = cx.d();
-    let modern = m.look == Look::Modern;
-    let w = cx.screen.w;
-    let pal = cx.theme.palette();
-    // Rows: Look, Theme (Modern only), then the two switches side by side.
-    let rows = if modern { 2.0 } else { 1.0 };
-    // On a narrow phone the two switches do not fit side by side with their words: one per row.
-    let narrow = w < (2.0 * SIDE_DP + 312.0 + 40.0) * d;
-    let switch_rows = if narrow { 2.0 } else { 1.0 };
-    let card = Rect::new(SIDE_DP * d, top, w - 2.0 * SIDE_DP * d, (10.0 + rows * (gp::SEG_H_DP + 8.0) + switch_rows * 44.0 + 10.0) * d);
-    if cx.seen(card) {
-        if let Some(ui) = cx.ui.as_deref_mut() {
-            ui.batch.rect(card, Rgba::hex(pal.card), pal.r_card * d);
+/// The words of the Display sheet's rows (Theme is Modern only).
+pub fn display_rows(modern: bool) -> Vec<&'static str> {
+    if modern { vec!["Look", "Theme", "Frosted glass", "Reduce motion"] } else { vec!["Look", "Frosted glass", "Reduce motion"] }
+}
+
+const LOOK_W_DP: f32 = 170.0;
+const THEME_W_DP: f32 = 215.0;
+
+/// Where each setting's control sits in the Display sheet: at the right end of its own full-width row.
+pub fn display_controls(rows: &[Rect], modern: bool, d: f32) -> Vec<(Control, Rect)> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    let seg_at = |r: &Rect, w: f32, n: usize| segmented(r.x + r.w - 20.0 * d - w * d, r.y + r.h * 0.5 - gp::SEG_H_DP * d * 0.5, w * d, n, d);
+    if let Some(r) = rows.get(k) {
+        let seg = seg_at(r, LOOK_W_DP, 2);
+        for i in 0..2 {
+            out.push((Control::Look(i), seg.taps[i]));
         }
     }
-    let mut y = top + 10.0 * d;
-    let look = segmented(card.x + 12.0 * d, y, 190.0 * d, 2, d);
-    if cx.seen(look.track) {
-        if let Some(ui) = cx.ui.as_deref_mut() {
-            draw_segmented(ui, &look, &LOOK_WORDS, usize::from(m.look == Look::Classic));
-        }
-    }
-    for i in 0..2 {
-        cx.hit(Control::Look(i), look.taps[i]);
-    }
-    y += (gp::SEG_H_DP + 8.0) * d;
+    k += 1;
     if modern {
-        let theme = segmented(card.x + 12.0 * d, y, 270.0 * d, 3, d);
-        let active = match m.mode {
-            ThemeMode::System => 0,
-            ThemeMode::Light => 1,
-            ThemeMode::Dark => 2,
-        };
-        if cx.seen(theme.track) {
-            if let Some(ui) = cx.ui.as_deref_mut() {
-                draw_segmented(ui, &theme, &THEME_WORDS, active);
+        if let Some(r) = rows.get(k) {
+            let seg = seg_at(r, THEME_W_DP, 3);
+            for i in 0..3 {
+                out.push((Control::Theme(i), seg.taps[i]));
             }
         }
-        for i in 0..3 {
-            cx.hit(Control::Theme(i), theme.taps[i]);
-        }
-        y += (gp::SEG_H_DP + 8.0) * d;
+        k += 1;
     }
-    let half = if narrow { card.w - 24.0 * d } else { (card.w - 24.0 * d) * 0.5 };
-    for (k, (label, on, ctl)) in [("Frosted glass", m.frosted, Control::Frosted), ("Reduce motion", m.reduce_motion, Control::ReduceMotion)].into_iter().enumerate() {
-        let (x0, cy) = if narrow { (card.x + 12.0 * d, y + 22.0 * d + k as f32 * 44.0 * d) } else { (card.x + 12.0 * d + k as f32 * half, y + 22.0 * d) };
-        let cell = Rect::new(x0, cy - 22.0 * d, half, 44.0 * d);
-        cx.row_text(x0 + 4.0 * d, Rect::new(x0, cell.y, half - 70.0 * d, cell.h), label);
-        let sw = switch_rect(x0 + half - 6.0 * d, cy, d);
-        if cx.seen(sw) {
-            if let Some(ui) = cx.ui.as_deref_mut() {
-                draw_switch(ui, sw, on);
-            }
+    for c in [Control::Frosted, Control::ReduceMotion] {
+        if let Some(r) = rows.get(k) {
+            out.push((c, *r));
         }
-        cx.hit(ctl, cell);
+        k += 1;
     }
-    card.y + card.h
+    out
+}
+
+/// Draws the Display sheet's controls (the sheet draws the words).
+pub fn draw_display_controls(ui: &mut Ui, rows: &[Rect], m: &Model) {
+    let d = ui.d();
+    let modern = m.look == Look::Modern;
+    let mut k = 0;
+    let row_mid = |rows: &[Rect], k: usize| rows.get(k).map(|r| (*r, r.y + r.h * 0.5));
+    if let Some((r, cy)) = row_mid(rows, k) {
+        let seg = segmented(r.x + r.w - 20.0 * d - LOOK_W_DP * d, cy - gp::SEG_H_DP * d * 0.5, LOOK_W_DP * d, 2, d);
+        draw_segmented(ui, &seg, &LOOK_WORDS, usize::from(m.look == Look::Classic));
+    }
+    k += 1;
+    if modern {
+        if let Some((r, cy)) = row_mid(rows, k) {
+            let seg = segmented(r.x + r.w - 20.0 * d - THEME_W_DP * d, cy - gp::SEG_H_DP * d * 0.5, THEME_W_DP * d, 3, d);
+            let active = match m.mode {
+                ThemeMode::System => 0,
+                ThemeMode::Light => 1,
+                ThemeMode::Dark => 2,
+            };
+            draw_segmented(ui, &seg, &THEME_WORDS, active);
+        }
+        k += 1;
+    }
+    for on in [m.frosted, m.reduce_motion] {
+        if let Some((r, cy)) = row_mid(rows, k) {
+            draw_switch(ui, switch_rect(r.x + r.w - 20.0 * d, cy, d), on);
+        }
+        k += 1;
+    }
 }
 
 const NONE: Lead = Lead::None;
@@ -561,15 +554,22 @@ fn fields_tab(cx: &mut Cx, m: &Model, mut y: f32) -> f32 {
         cx.hit(Control::Chip(i), *r);
     }
     y += gp::SEG_H_DP * d + SIDE_DP * d;
-    // The slider over the picture, as Holo Manga's sits over a video.
-    let touch = Rect::new(SIDE_DP * d, y, cx.screen.w - 2.0 * SIDE_DP * d, 44.0 * d);
+    // The slider on a card like the rows, so its track reads over the picture.
+    let plate = Rect::new(SIDE_DP * d, y, cx.screen.w - 2.0 * SIDE_DP * d, 44.0 * d + 16.0 * d);
+    if cx.seen(plate) {
+        let pal = cx.theme.palette();
+        if let Some(ui) = cx.ui.as_deref_mut() {
+            ui.batch.rect(plate, Rgba::hex(pal.card), pal.r_card * d);
+        }
+    }
+    let touch = Rect::new(plate.x + 16.0 * d, plate.y + 8.0 * d, plate.w - 32.0 * d, 44.0 * d);
     if cx.seen(touch) {
         if let Some(ui) = cx.ui.as_deref_mut() {
             draw_slider(ui, touch, &Slider { frac: m.slider, from_right: false, held: false });
         }
     }
     cx.hit(Control::Slider, touch);
-    y + 44.0 * d + SIDE_DP * d
+    plate.y + plate.h + SIDE_DP * d
 }
 
 fn toasts_tab(cx: &mut Cx, m: &Model, mut y: f32) -> f32 {

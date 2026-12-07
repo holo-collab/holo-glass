@@ -78,7 +78,7 @@ fn reveal(a: &mut DemoApp, c: Control) {
     for _ in 0..30 {
         let r = a.control_rect(c).unwrap_or_else(|| panic!("no control {c:?}"));
         let (_, y) = centre(r);
-        if c == Control::SearchButton || (y > 96.0 * D && y < bar_top - 20.0 * D) {
+        if c == Control::SearchButton || c == Control::Display || (y > 96.0 * D && y < bar_top - 20.0 * D) {
             return;
         }
         let dy = if y >= bar_top - 20.0 * D { -(H * 0.12) } else { H * 0.12 };
@@ -87,7 +87,32 @@ fn reveal(a: &mut DemoApp, c: Control) {
     panic!("could not bring {c:?} into view");
 }
 
+/// The four display settings live in the Display sheet (the gear in the title bar opens it).
+fn is_setting(c: Control) -> bool {
+    matches!(c, Control::Look(_) | Control::Theme(_) | Control::Frosted | Control::ReduceMotion)
+}
+
+/// Where a setting's control lies in the Display sheet (opened and closed again), if it has one now.
+fn setting_rect(a: &mut DemoApp, c: Control) -> Option<Rect> {
+    let g = a.control_rect(Control::Display).expect("the gear");
+    let (x, y) = centre(g);
+    tap(a, x, y);
+    assert_eq!(a.overlay(), Some(Overlay::Display));
+    let r = a.control_rect(c);
+    a.back();
+    r
+}
+
 fn tap_control(a: &mut DemoApp, c: Control) {
+    if is_setting(c) {
+        let (x, y) = centre(a.control_rect(Control::Display).expect("the gear"));
+        tap(a, x, y);
+        assert_eq!(a.overlay(), Some(Overlay::Display));
+        let (x, y) = centre(a.control_rect(c).unwrap_or_else(|| panic!("the Display sheet lacks {c:?}")));
+        tap(a, x, y);
+        a.back();
+        return;
+    }
     reveal(a, c);
     let r = a.control_rect(c).unwrap_or_else(|| panic!("no control {c:?} on {:?}", a.tab()));
     let (x, y) = centre(r);
@@ -135,9 +160,10 @@ fn every_tab_opens_its_screen() {
     for t in Tab::ALL {
         go_tab(&mut a, t);
         assert_eq!(a.tab(), t);
-        // The settings strip is on every screen.
+        // The gear is on every screen and opens the Display sheet with the four settings.
+        assert!(a.control_rect(Control::Display).is_some(), "{t:?} lacks the gear");
         for c in [Control::Look(0), Control::Look(1), Control::Theme(0), Control::Theme(2), Control::Frosted, Control::ReduceMotion] {
-            assert!(a.control_rect(c).is_some(), "{t:?} lacks {c:?}");
+            assert!(setting_rect(&mut a, c).is_some(), "{t:?} lacks {c:?}");
         }
         let own = match t {
             Tab::Buttons => Control::PlainButton(0),
@@ -162,15 +188,15 @@ fn return_bars() -> Control {
 fn classic_hides_the_theme_choice_and_turns_dark() {
     let mut a = app();
     assert!(!a.theme().dark(), "the phone is in light mode");
-    assert!(a.control_rect(Control::Theme(0)).is_some());
+    assert!(setting_rect(&mut a, Control::Theme(0)).is_some());
     tap_control(&mut a, Control::Look(1));
     assert_eq!(a.theme().look, Look::Classic);
     assert!(a.theme().dark(), "Classic is dark only");
-    assert!(a.control_rect(Control::Theme(0)).is_none(), "Classic has no Theme choice");
+    assert!(setting_rect(&mut a, Control::Theme(0)).is_none(), "Classic has no Theme choice");
     tap_control(&mut a, Control::Look(0));
     assert_eq!(a.theme().look, Look::Modern);
     assert!(!a.theme().dark());
-    assert!(a.control_rect(Control::Theme(1)).is_some());
+    assert!(setting_rect(&mut a, Control::Theme(1)).is_some());
     tap_control(&mut a, Control::Theme(2));
     assert_eq!(a.model().mode, ThemeMode::Dark);
     assert!(a.theme().dark());
@@ -272,7 +298,7 @@ fn every_screen_rests_after_use() {
         go_tab(&mut a, t);
         clock.settle(&mut a, 2.0);
         let ids: Vec<Control> = a.controls().into_iter().map(|(c, _)| c).collect();
-        assert!(ids.len() >= 7, "{t:?} has only {} controls", ids.len());
+        assert!(ids.len() >= 1, "{t:?} has only {} controls", ids.len());
         for c in ids {
             // The Classic look hides the Theme choice, so a control may be gone by its turn.
             if a.control_rect(c).is_none() {
@@ -418,7 +444,7 @@ fn scrolled_to_the_end_nothing_sits_under_the_tab_bar() {
         scroll_to_end(&mut a);
         let bar_top = a.bar_top();
         let all = a.controls();
-        assert!(all.len() >= 4, "{t:?} has only {} controls", all.len());
+        assert!(all.len() >= 1, "{t:?} has only {} controls", all.len());
         for (c, r) in all {
             assert!(r.y + r.h <= bar_top - 16.0 * D + 0.5, "{t:?}: {c:?} at {r:?} is not 16 dp above the tab bar (top {bar_top})");
         }
@@ -431,7 +457,7 @@ fn controls_keep_16_dp_from_the_edges() {
     for t in Tab::ALL {
         go_tab(&mut a, t);
         let all = a.controls();
-        assert!(all.len() >= 7, "{t:?} has only {} controls", all.len());
+        assert!(all.len() >= 1, "{t:?} has only {} controls", all.len());
         for (c, r) in all {
             // The chip row runs to the page's edge by design (it fades out there).
             if matches!(c, Control::Chip(_)) {
@@ -494,6 +520,7 @@ fn screen_pictures() {
             clock.settle(&mut a, 2.0);
             shoot(&mut a, label);
         };
+        open(Tab::Buttons, Control::Display, "display", &mut shoot, 0.0, None);
         open(Tab::Sheets, Control::OpenSheet, "sheet", &mut shoot, 0.0, None);
         open(Tab::Sheets, Control::OpenAlert, "alert", &mut shoot, 0.0, None);
         open(Tab::Sheets, Control::OneButtonAlert, "notice", &mut shoot, 0.0, None);
@@ -508,18 +535,60 @@ fn screen_pictures() {
 }
 
 #[test]
-fn the_settings_strip_is_compact_and_the_pieces_get_two_thirds() {
+fn the_page_under_the_title_is_all_pieces_and_the_display_sheet_holds_the_settings() {
     for t in Tab::ALL {
+        for classic in [false, true] {
+            let mut a = app();
+            if classic {
+                tap_control(&mut a, Control::Look(1));
+            }
+            go_tab(&mut a, t);
+            // The gear is a round 44 dp button at the right of the title bar (on Fields, left of the magnifier).
+            let g = a.control_rect(Control::Display).unwrap();
+            assert!((g.w - 44.0 * D).abs() < 0.5 && g.y >= 0.0 && g.y + g.h <= crate::screens::content_top(&a.screen()), "{t:?}: {g:?}");
+            if t != Tab::Fields {
+                assert!((g.x + g.w - (W - 16.0 * D)).abs() < 0.5, "{t:?}: the gear sits at the right edge: {g:?}");
+            } else {
+                let m = a.control_rect(Control::SearchButton).unwrap();
+                assert!(g.x + g.w <= m.x, "the gear sits left of the magnifier");
+            }
+            // The sheet's controls each sit in their own full-width row, inside the sheet, none overlapping.
+            let (x, y) = centre(g);
+            tap(&mut a, x, y);
+            let sheet = a.modal_rect().unwrap();
+            let rows: Vec<Rect> = a.controls().into_iter().filter(|(c, _)| is_setting(*c)).map(|(_, r)| r).collect();
+            assert!(rows.len() >= 4);
+            for r in &rows {
+                assert!(r.x >= sheet.x && r.x + r.w <= sheet.x + sheet.w && r.y >= sheet.y && r.y + r.h <= sheet.y + sheet.h, "{r:?} outside {sheet:?}");
+            }
+            a.back();
+        }
+    }
+}
+
+#[test]
+fn a_plain_tap_in_the_gesture_strip_works_but_a_drag_from_it_is_the_systems() {
+    for classic in [false, true] {
         let mut a = app();
-        go_tab(&mut a, t);
-        let strip_bottom = ["Frosted", "Reduce"].iter().enumerate().map(|(i, _)| {
-            let c = if i == 0 { Control::Frosted } else { Control::ReduceMotion };
-            let r = a.control_rect(c).unwrap();
-            r.y + r.h
-        }).fold(0.0, f32::max);
-        let below_title = 84.0 * D;
-        let share = (H - strip_bottom) / (H - below_title);
-        assert!(share >= 2.0 / 3.0, "{t:?}: pieces get only {share:.2} of the screen below the title");
+        // The phone says its Back strip is 30 dp each side (wider than the last tab's centre).
+        a.set_gesture_insets(30.0 * D, 30.0 * D);
+        if classic {
+            tap_control(&mut a, Control::Look(1));
+        }
+        for i in [6usize, 0, 3] {
+            let (x, y) = centre(a.tab_cell(i));
+            if i != 3 && classic {
+                assert!(x < 30.0 * D || x > W - 30.0 * D, "the last and first tab centres lie in the strip in Classic ({x})");
+            }
+            tap(&mut a, x, y);
+            assert_eq!(a.tab().index(), i, "classic={classic}: a tap on tab {i} at x={x} must select it");
+        }
+        // A drag that starts in the strip does not scroll the page.
+        let before = a.scroll();
+        drag(&mut a, 5.0 * D, H * 0.5, -H * 0.3);
+        assert_eq!(a.scroll(), before, "a drag from the strip is the system's");
+        drag(&mut a, W * 0.5, H * 0.5, -H * 0.3);
+        assert!(a.scroll() > before, "a drag in the middle scrolls");
     }
 }
 
