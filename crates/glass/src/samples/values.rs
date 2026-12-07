@@ -26,3 +26,19 @@ pub const SEGMENT_ACTIVE: usize = 1;
 pub const SEGMENT_W_DP: f32 = 300.0;
 
 pub const SLIDER_FRAC: f32 = 0.4;
+
+pub const ROWS_LABEL: &str = "General";
+pub const ROWS_TITLES: [&str; 5] = ["Appearance", "Size", "Show hints", "Offline copies", "Compact view"];
+pub const ROWS_DESCS: [&str; 5] = ["", "", "", "Keeps what you opened last on this device so it opens without a connection.", ""];
+pub const ROWS_DESC_LINES: [usize; 5] = [0, 0, 0, 2, 0];
+pub const ROWS_VALUE: &str = "Medium";
+pub const ROWS_NOTE: &str = "Changes take effect at once.";
+
+pub const LIST_TITLE: &str = "Items";
+pub const LIST_COUNT: &str = "40 items";
+pub const LIST_ROWS: usize = 40;
+pub const LIST_NAME: &str = "Item";
+pub const LIST_CURRENT: usize = 12;
+pub const LIST_MARKED: usize = 30;
+pub const LIST_HEADINGS: [usize; 2] = [1, 21];
+pub const LIST_HEADING_NAMES: [&str; 2] = ["Earlier", "Later"];

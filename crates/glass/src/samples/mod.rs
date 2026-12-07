@@ -174,6 +174,73 @@ fn slider_frame(s: &SampleSetup) -> (Rect, f32) {
     (t, t.h * 0.5)
 }
 
+/// The sample card of rows. The label starts on the inset in landscape (the screen is short).
+pub fn rows_parts(s: &SampleSetup) -> crate::lists::CardLayout {
+    use crate::icons::{Icon, LineIcon};
+    use crate::lists::{Card, End, Lead, Row, card_layout};
+    let d = s.screen.d;
+    let (_, mut top, _) = column(s);
+    if s.screen.w > s.screen.h {
+        top = s.screen.top_ins - crate::glass_parts::LABEL_TOP_DP * d;
+    }
+    let t = values::ROWS_TITLES;
+    let ds = values::ROWS_DESCS;
+    let rows = [
+        Row { title: t[0], desc: ds[0], lead: Lead::Icon(Icon::Line(LineIcon::Palette)), end: End::None },
+        Row { title: t[1], desc: ds[1], lead: Lead::None, end: End::Value(values::ROWS_VALUE) },
+        Row { title: t[2], desc: ds[2], lead: Lead::None, end: End::Switch(true) },
+        Row { title: t[3], desc: ds[3], lead: Lead::None, end: End::Switch(false) },
+        Row { title: t[4], desc: ds[4], lead: Lead::None, end: End::Tick(true) },
+    ];
+    let card = Card { label: Some(values::ROWS_LABEL), rows: &rows, note: Some(values::ROWS_NOTE) };
+    card_layout(&card, 0.0, top, s.screen.w, &values::ROWS_DESC_LINES, d)
+}
+
+fn rows_frame(s: &SampleSetup) -> (Rect, f32) {
+    (rows_parts(s).card, crate::glass_parts::CARD_R_DP * s.screen.d)
+}
+
+/// The words of the sample list's lines.
+pub struct ListWords {
+    names: Vec<String>,
+}
+
+impl ListWords {
+    pub fn new() -> ListWords {
+        ListWords { names: (1..=values::LIST_ROWS).map(|i| format!("{} {i}", values::LIST_NAME)).collect() }
+    }
+
+    pub fn line(&self, i: usize) -> crate::lists::ListLine<'_> {
+        let heading = values::LIST_HEADINGS.iter().position(|&h| h == i);
+        crate::lists::ListLine {
+            name: heading.map_or(self.names[i].as_str(), |h| values::LIST_HEADING_NAMES[h]),
+            sub: "",
+            current: i == values::LIST_CURRENT,
+            dim: false,
+            marked: i == values::LIST_MARKED,
+            heading: heading.is_some(),
+            wrap: false,
+        }
+    }
+}
+
+impl Default for ListWords {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn list_parts(s: &SampleSetup) -> crate::lists::ListLayout {
+    let words = ListWords::new();
+    let line = |i: usize| words.line(i);
+    let list = crate::lists::List { title: values::LIST_TITLE, count: values::LIST_COUNT, rows: values::LIST_ROWS, line: &line, scroll: 0.0 };
+    crate::lists::list_layout(&list, crate::lists::ListPlace::Sheet, &s.screen)
+}
+
+fn list_frame_of(s: &SampleSetup) -> (Rect, f32) {
+    (list_parts(s).frame.panel, crate::glass_parts::SHEET_R_DP * s.screen.d)
+}
+
 /// The piece's frame and corner radius, from layout only.
 pub fn frame(kind: Kind, s: &SampleSetup) -> (Rect, f32) {
     match kind {
@@ -182,6 +249,8 @@ pub fn frame(kind: Kind, s: &SampleSetup) -> (Rect, f32) {
         Kind::Chips => chips_frame(s),
         Kind::Segmented => segmented_frame(s),
         Kind::Slider => slider_frame(s),
+        Kind::Rows => rows_frame(s),
+        Kind::List => list_frame_of(s),
         #[allow(unreachable_patterns)]
         _ => unimplemented!("{kind:?} has no sample yet"),
     }
