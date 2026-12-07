@@ -42,7 +42,7 @@ sed -i 's/^fn draw_row_cards_at(/pub(crate) fn draw_row_cards_at(/' "$W/crates/u
 # 4. Build and run in the copy, with its build folder under the scratch area.
 mkdir -p "$KIT/fixtures/hm"
 CARGO_TARGET_DIR=/home/debian/holo-glass-work/hm-target \
-HG_FIXTURE_OUT="$KIT/fixtures/hm" \
+HG_FIXTURE_OUT="$KIT/fixtures/hm" HG_OWN_OUT=/home/debian/holo-glass-work/hm-own \
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
   timeout 1800 cargo test --manifest-path "$W/Cargo.toml" -p manga-ui --features wgpu kit_fixtures -- --nocapture
 

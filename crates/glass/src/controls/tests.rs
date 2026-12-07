@@ -26,7 +26,9 @@ fn a_button_keeps_its_height_and_grows_with_its_words() {
     }
     let classic = samples::setup(3, Size::Phone).theme;
     let b = Button { label: "Go", kind: ButtonKind::Primary, danger: false, size: ButtonSize::Main };
-    assert_eq!(button_rect(&b, 700.0, 300.0, 100.0, &classic, 2.0).h, button_h_dp(ButtonSize::Main, false) * 2.0);
+    // Holo Manga sizes a button by its palette being round, and Classic's desk palette is round too:
+    // Classic keeps Modern's heights (it draws them square), as every layout of Classic does.
+    assert_eq!(button_rect(&b, 700.0, 300.0, 100.0, &classic, 2.0).h, button_h_dp(ButtonSize::Main, true) * 2.0);
 }
 
 #[test]

@@ -18,11 +18,18 @@ pub(crate) fn require_gpu() -> (Gl, Renderer) {
         }
         panic!("no graphics card (set VK_DRIVER_FILES, or HG_ALLOW_NO_GPU=1 to skip)");
     };
-    let mut r = Renderer::new(&gl, RendererConfig::LAUNCHER);
+    let r = new_renderer(&gl);
+    (gl, r)
+}
+
+/// A new renderer with its fonts loaded: a fresh glyph atlas, so letters sit where Holo Manga's
+/// own fresh renderer puts them.
+pub(crate) fn new_renderer(gl: &Gl) -> Renderer {
+    let mut r = Renderer::new(gl, RendererConfig::LAUNCHER);
     r.load_fonts();
     // Every glyph is drawn in the first frame (the phone spreads them over frames).
     r.set_glyph_budget(std::time::Duration::from_secs(30));
-    (gl, r)
+    r
 }
 
 /// Draws what `build` puts on a screen of the sample's size and returns the picture (RGBA, the

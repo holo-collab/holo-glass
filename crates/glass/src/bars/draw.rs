@@ -31,6 +31,7 @@ fn draw_header_icon(ui: &mut Ui, boxed: Rect, icon: Icon) {
     let (cx, cy) = (boxed.x + boxed.w * 0.5, boxed.y + boxed.h * 0.5);
     match icon {
         Icon::Line(LineIcon::Search) => glass::draw_search_icon(ui.batch, cx, cy, d, ink),
+        Icon::Line(LineIcon::Filter) => glass::draw_filter_icon(ui.batch, cx, cy, d, ink),
         _ => draw_glyph(ui, boxed, Glyph::Icon(icon)),
     }
 }

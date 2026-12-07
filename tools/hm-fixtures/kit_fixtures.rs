@@ -617,7 +617,7 @@ fn build(kind: &str, c: &mut Ctx, b: &mut Batch) {
 
 fn fmt(i: &Instance) -> String {
     let f = |a: &[f32; 4]| format!("{:.3} {:.3} {:.3} {:.3}", a[0], a[1], a[2], a[3]);
-    format!("rect {} | color {} | params {}", f(&i.rect), f(&i.color), f(&i.params))
+    format!("rect {} | color {} | params {} | uv {} | extra {}", f(&i.rect), f(&i.color), f(&i.params), f(&i.uv), f(&i.extra))
 }
 
 #[test]
@@ -625,14 +625,15 @@ fn export_kit_fixtures() {
     let out = std::env::var("HG_FIXTURE_OUT").expect("HG_FIXTURE_OUT must name the folder for the fixtures");
     std::fs::create_dir_all(&out).unwrap();
     let gl = Gl::headless().expect("no graphics card (set VK_DRIVER_FILES)");
-    let mut r = Renderer::new(&gl, RendererConfig::LAUNCHER);
-    r.load_fonts();
-    r.set_glyph_budget(std::time::Duration::from_secs(30));
     let mut count = 0;
     for (vi, (vname, ..)) in VARIANTS.iter().enumerate() {
         let st = state(vi);
         let pal = palette(&st);
         for kind in KINDS {
+            // A fresh renderer for each picture, so the letters sit in the same places of the atlas as in the kit's.
+            let mut r = Renderer::new(&gl, RendererConfig::LAUNCHER);
+            r.load_fonts();
+            r.set_glyph_budget(std::time::Duration::from_secs(30));
             // Holo Manga's per-frame switches, as `draw_app` sets them.
             manga_core::motion::set_frame(false, 0, 0.0);
             manga_core::motion::set_touch(None);
@@ -684,4 +685,30 @@ fn export_kit_fixtures() {
     }
     eprintln!("wrote {count} fixtures to {out}");
     assert_eq!(count, 64);
+}
+
+/// For the lead's eye only (not compared): Holo Manga's own samples of a few of its panels, drawn
+/// by its whole screen code, in Modern dark and Classic, to `HG_OWN_OUT` when that is set.
+#[test]
+fn export_holo_manga_own_samples() {
+    let Ok(out) = std::env::var("HG_OWN_OUT") else { return };
+    std::fs::create_dir_all(&out).unwrap();
+    let gl = Gl::headless().expect("no graphics card (set VK_DRIVER_FILES)");
+    for (name, kind) in [("history", manga_core::ui::ModalKind::History), ("choice", manga_core::ui::ModalKind::Choice), ("jump", manga_core::ui::ModalKind::Jump), ("title-menu", manga_core::ui::ModalKind::TitleMenu)] {
+        for (lname, look) in [("modern-dark", Look::Modern), ("classic", Look::Classic)] {
+            let mut r = Renderer::new(&gl, RendererConfig::LAUNCHER);
+            r.load_fonts();
+            r.set_glyph_budget(std::time::Duration::from_secs(30));
+            let mut pages = manga_platform::page_pass::PagePass::new(&gl);
+            let s = manga_core::ui::modal_samples::SampleSetup { look, frosted: true, width: W, height: H, density: D, desktop: false };
+            let (_db, mut st) = manga_core::ui::modal_samples::modal_sample(kind, s);
+            let mut b = Batch::new();
+            for _ in 0..30 {
+                st.advance_motion_ms(100.0);
+                draw_app(&gl, &mut r, &mut pages, &mut b, &mut st);
+            }
+            let img = gl.capture((W as u32, H as u32));
+            image::RgbaImage::from_raw(W as u32, H as u32, img).unwrap().save(format!("{out}/{name}-{lname}.png")).unwrap();
+        }
+    }
 }

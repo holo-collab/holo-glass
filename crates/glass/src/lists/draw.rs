@@ -171,7 +171,10 @@ pub fn draw_list(ui: &mut Ui, list: &List, l: &ListLayout, place: ListPlace, for
     let (pal, d) = (ui.pal(), ui.d());
     let f = l.frame;
     let fill = ui.theme.control_fill();
-    let live = holo_glass_draw::glass::Live { materialise: form.clamp(0.0, 1.0), ..Default::default() };
+    // The panel's glass grows with the same shape as a menu's: thicker as it forms (Holo Manga's
+    // panels are drawn grown, at thickness 1.5).
+    let p = [f.panel.x, f.panel.y, f.panel.w, f.panel.h];
+    let live = crate::overlays::grow::live_of(&crate::motion::menu_shape(form, ui.motion.reduced, p, gp::SHEET_R_DP * d, p, gp::SHEET_R_DP * d));
     glass_surface_live(ui.batch, pal, d, f.panel, gp::SHEET_R_DP * d, fill, pal.bg, true, live);
     let (ink, soft) = (Rgba::hex(pal.text), glass_ink(pal, false));
     let em = pal.px(Role::Heading, d);

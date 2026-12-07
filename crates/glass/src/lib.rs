@@ -30,3 +30,5 @@ mod board_tests;
 pub mod samples;
 #[cfg(test)]
 mod measure_tests;
+#[cfg(test)]
+mod compare_tests;

@@ -393,6 +393,13 @@ pub fn draw_clear_disc(batch: &mut Batch, pal: &Palette, d: f32, cx: f32, cy: f3
 }
 
 /// The magnifier of a search button or field, centred on (`cx`, `cy`).
+/// The header's filter mark, drawn by hand as Holo Manga does: three bars, each shorter than the one above.
+pub fn draw_filter_icon(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
+    batch.rect(Rect::new(cx - 8.5 * d, cy - 5.5 * d, 17.0 * d, 2.0 * d), col, 0.8 * d);
+    batch.rect(Rect::new(cx - 5.5 * d, cy - 0.5 * d, 11.0 * d, 2.0 * d), col, 0.8 * d);
+    batch.rect(Rect::new(cx - 2.5 * d, cy + 4.5 * d, 5.0 * d, 2.0 * d), col, 0.8 * d);
+}
+
 pub fn draw_search_icon(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
     let (gx, gy, r) = (cx - 1.8 * d, cy - 1.8 * d, 6.2 * d);
     batch.outline_raw(Rect::new(gx - r, gy - r, r * 2.0, r * 2.0), col, r, 2.0 * d);

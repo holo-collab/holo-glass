@@ -25,7 +25,7 @@ pub struct Button<'a> {
 /// its size asks in this look, right edge at `right`, centred on `cy`.
 pub fn button_rect(b: &Button, right: f32, cy: f32, label_w: f32, theme: &Theme, d: f32) -> Rect {
     let w = ui_parts::button_width(label_w, 0.0, d);
-    ui_parts::button_rect(right, cy, w, ui_parts::button_h_dp(b.size, theme.modern()), d)
+    ui_parts::button_rect(right, cy, w, ui_parts::button_h_dp(b.size, theme.palette().round), d)
 }
 
 /// A switch: 64 by 28 dp, right edge at `right`, centred on `cy`.

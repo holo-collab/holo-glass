@@ -600,7 +600,9 @@ pub fn draw_piece_words(ui: &mut crate::ui::Ui, kind: Kind, scroll_frac: f32, wo
             let l = rows_layout_of(&s, &card, &lines, &ends);
             info.2 = l.rows.first().map(|(_, g)| g.text_x);
             crate::lists::draw_card(ui, &card, &l);
-            frame = l.card;
+            if words == Words::Long {
+                frame = l.card;
+            }
         }
         Kind::List => {
             let list_words = ListWords::new_for(words);
