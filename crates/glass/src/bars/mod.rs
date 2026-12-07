@@ -8,7 +8,7 @@ use crate::screen::Screen;
 use holo_glass_draw::Rect;
 
 mod draw;
-pub use draw::{draw_progress, draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, head_step, spoke_alpha};
+pub use draw::{draw_progress, draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, draw_top_bar_scrolled, head_step, spoke_alpha};
 
 #[cfg(test)]
 mod tests;

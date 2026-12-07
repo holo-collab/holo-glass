@@ -465,11 +465,11 @@ pub enum Backdrop {
 }
 
 /// The backdrop each kind is sampled on. Only glass over content (floating buttons and capsules,
-/// the slider as it is drawn over video, sheets, lists, bars, menus, toasts) sits on the busy
+/// the slider as it is drawn over video, sheets, lists, the tab bar, menus, toasts) sits on the busy
 /// picture; everything else sits on the plain page.
 pub fn backdrop(kind: Kind) -> Backdrop {
     match kind {
-        Kind::Switch | Kind::Chips | Kind::Segmented | Kind::Rows | Kind::SearchField | Kind::Progress => Backdrop::Page,
+        Kind::Switch | Kind::Chips | Kind::Segmented | Kind::Rows | Kind::TopBar | Kind::SearchField | Kind::Progress => Backdrop::Page,
         _ => Backdrop::Picture,
     }
 }
@@ -663,10 +663,10 @@ mod tests {
     #[test]
     fn only_glass_over_content_sits_on_the_busy_picture() {
         use Kind::*;
-        for k in [Button, Slider, List, Sheet, Alert, TextDialog, Menu, TopBar, TabBar, Toast] {
+        for k in [Button, Slider, List, Sheet, Alert, TextDialog, Menu, TabBar, Toast] {
             assert_eq!(backdrop(k), Backdrop::Picture, "{k:?}");
         }
-        for k in [Switch, Chips, Segmented, Rows, SearchField, Progress] {
+        for k in [Switch, Chips, Segmented, Rows, TopBar, SearchField, Progress] {
             assert_eq!(backdrop(k), Backdrop::Page, "{k:?}");
         }
         for k in Kind::ALL {

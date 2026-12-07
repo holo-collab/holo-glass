@@ -39,6 +39,17 @@ fn draw_header_icon(ui: &mut Ui, boxed: Rect, icon: Icon) {
 /// page, and at the right the icon buttons (one round, two or three in a capsule) and/or a text
 /// capsule. `h` is `top_bar_layout`'s answer, laid out with the text button's measured width.
 pub fn draw_top_bar(ui: &mut Ui, t: &TopBar, h: &HeaderRects) {
+    draw_top_bar_with(ui, t, h, true);
+}
+
+/// The header once the page has scrolled under it: only its glass (Back and the buttons) stays,
+/// blurring what is under it. The page's name has gone, as Holo Manga's does (its words fade out as
+/// content comes under them, so they never sit on blurred covers).
+pub fn draw_top_bar_scrolled(ui: &mut Ui, t: &TopBar, h: &HeaderRects) {
+    draw_top_bar_with(ui, t, h, false);
+}
+
+fn draw_top_bar_with(ui: &mut Ui, t: &TopBar, h: &HeaderRects, title: bool) {
     // A header is a control of the page: a lens in it is painted where it is drawn.
     ui.batch.mark_controls();
     let (pal, d) = (ui.pal(), ui.d());
@@ -55,8 +66,10 @@ pub fn draw_top_bar(ui: &mut Ui, t: &TopBar, h: &HeaderRects) {
     } else {
         pal.px(role, d)
     };
-    let base = label_baseline(h.cy - gp::CONTROL_DP * d * 0.5, gp::CONTROL_DP * d, em);
-    ui.r.text(ui.gl, ui.batch, t.title, h.title_x, base, em, h.title_room, Rgba::hex(pal.text), pal.weight(role));
+    if title {
+        let base = label_baseline(h.cy - gp::CONTROL_DP * d * 0.5, gp::CONTROL_DP * d, em);
+        ui.r.text(ui.gl, ui.batch, t.title, h.title_x, base, em, h.title_room, Rgba::hex(pal.text), pal.weight(role));
+    }
     // The controls at the right.
     match (t.icons.len(), t.text, h.trailing) {
         (0, Some(text), Some(_)) => draw_text_capsule(ui, h.boxes[0], text, fill),

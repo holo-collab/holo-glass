@@ -240,13 +240,13 @@ fn board_overlays_in_every_look_and_state() {
         Box::new(move |ui| {
             let theme = ui.theme;
             ui.motion.set_theme(&theme);
-            let al = crate::overlays::Alert { cancel: None, danger: false, message: "Saved. Nothing else to do.", ..samples::alert_spec() };
+            let al = crate::overlays::Alert { title: "Saved", go: "OK", cancel: None, danger: false, message: "Your list is up to date.", ..samples::alert_spec() };
             let l = crate::overlays::alert_layout(&al, &s.screen);
             crate::overlays::draw_alert(ui, &al, &l, 1.0);
         })
     };
     let notice_area = |s: &SampleSetup| {
-        let al = crate::overlays::Alert { cancel: None, danger: false, message: "Saved. Nothing else to do.", ..samples::alert_spec() };
+        let al = crate::overlays::Alert { title: "Saved", go: "OK", cancel: None, danger: false, message: "Your list is up to date.", ..samples::alert_spec() };
         crate::overlays::alert_layout(&al, &s.screen).panel
     };
     let c = stills(gl, r, "notice", "alert", Kind::Alert, &no_setup, &no_hold, &notice_area, &notice);
@@ -362,6 +362,24 @@ fn board_bars_in_every_look_and_state() {
     let b = stills(gl, r, "icon-held", "top-bar", Kind::TopBar, &no_setup, &icon, &area_of(Kind::TopBar), &default_piece(Kind::TopBar));
     assert!(distinct(&a));
     assert_ne!(a[..2], b[..2], "Modern's held header button lights up");
+
+    // Top bar scrolled: the busy picture under the bar, only its glass (and no page names) over it.
+    let scrolled = |s: &SampleSetup| -> Box<dyn Fn(&mut Ui)> {
+        let s = *s;
+        Box::new(move |ui| {
+            let theme = ui.theme;
+            ui.motion.set_theme(&theme);
+            let (w, h, d) = (ui.screen.w, ui.screen.h, ui.d());
+            samples::page::sample_page(ui.batch, w, h, d);
+            let text_w = crate::controls::label_w(ui, samples::values::TOPBAR_OPENED_TEXT, crate::palette::Role::Button);
+            for (spec, h) in samples::top_bar_specs().iter().zip(samples::top_bar_parts_with(&s, text_w).iter()) {
+                crate::bars::draw_top_bar_scrolled(ui, spec, h);
+            }
+        })
+    };
+    let sc = stills(gl, r, "scrolled", "top-bar", Kind::TopBar, &no_setup, &no_hold, &area_of(Kind::TopBar), &scrolled);
+    assert!(distinct(&sc));
+    assert_ne!(sc[..2], a[..2], "the scrolled header differs from the resting one");
 
     // Tab bar: resting, a finger on the bar (the mark lifts into its glass), another tab chosen.
     let a = stills(gl, r, "resting", "tab-bar", Kind::TabBar, &no_setup, &no_hold, &area_of(Kind::TabBar), &default_piece(Kind::TabBar));
