@@ -1,6 +1,6 @@
 # Copied from Holo Manga at cdd0338
 [workspace]
-members = ["crates/draw", "crates/platform", "crates/glass"]
+members = ["crates/draw", "crates/platform", "crates/glass", "demo/rust"]
 resolver = "2"
 
 [workspace.package]
