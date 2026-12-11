@@ -79,14 +79,14 @@ fn every_modern_button_is_glass_and_only_the_main_one_is_filled_with_the_accent(
         }
         assert_eq!(button_look(p, ButtonKind::Quiet, true).words, p.red, "{name}: red words");
         let l = button_look(p, ButtonKind::Primary, true);
-        assert_eq!((l.fill, l.words), (Some(p.red), p.on_main), "{name}: destructive main action is filled red");
+        assert_eq!((l.fill, l.words), (Some(p.red), 0xFFFFFF), "{name}: destructive main action is filled red");
     }
 }
 
 #[test]
 fn a_filled_button_keeps_the_light_rim_of_glass() {
     let mut b = Batch::new();
-    draw_prominent_fill(&mut b, D, Rect::new(10.0, 10.0, 300.0, 44.0 * D), MODERN_DARK.main);
+    draw_prominent_fill(&mut b, &MODERN_DARK, D, Rect::new(10.0, 10.0, 300.0, 44.0 * D), MODERN_DARK.main);
     let inst = b.instances();
     assert!(inst.iter().any(|i| i.params[1] == 0.0 && (i.color[2] - 1.0).abs() < 0.01 && i.color[0] < 0.1), "the accent fill");
     assert!(inst.iter().any(|i| i.params[1] > 0.0 && i.color[3] > 0.1), "and a thin light rim round it");

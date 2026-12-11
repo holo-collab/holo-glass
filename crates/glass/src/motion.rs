@@ -20,8 +20,11 @@ pub fn sstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// A step is never longer than this; a longer frame is split so the spring stays stable.
-const MAX_STEP: f32 = 1.0 / 60.0;
+/// A step is never longer than this; a longer frame is split so every host follows the same
+/// curve at 60 Hz and at 120 Hz.
+const MAX_STEP: f32 = 1.0 / 240.0;
+/// `Motion::advance` steps at 60 Hz, matching desktop frames; `Spring::step` splits each into `MAX_STEP`.
+const ADVANCE_STEP: f32 = 1.0 / 60.0;
 
 /// `(stiffness, damping at full strength)` of each kind of motion.
 pub mod preset {
@@ -70,17 +73,20 @@ impl Spring {
     /// Moves on by `dt` seconds. Returns whether it is still moving (false once it has settled
     /// on its target). The mockup's own step, repeated for long frames.
     pub fn step(&mut self, dt: f32, reduced: bool) -> bool {
-        let n = (dt / MAX_STEP).ceil().max(1.0) as u32;
+        if dt <= 0.0 {
+            return self.is_moving();
+        }
+        let n = (dt / MAX_STEP - 1e-3).ceil().max(1.0) as u32;
         let h = dt / n as f32;
         let c = self.damping(reduced);
         for _ in 0..n {
             self.v += (-self.k * (self.x - self.to) - c * self.v) * h;
             self.x += self.v * h;
-        }
-        if (self.x - self.to).abs() < 0.0008 && self.v.abs() < 0.01 {
-            self.x = self.to;
-            self.v = 0.0;
-            return false;
+            if (self.x - self.to).abs() < 0.0008 && self.v.abs() < 0.01 {
+                self.x = self.to;
+                self.v = 0.0;
+                return false;
+            }
         }
         true
     }
@@ -138,6 +144,89 @@ pub fn menu_shape(m: f32, reduced: bool, from: [f32; 4], r_from: f32, to: [f32; 
 /// 16 at full strength, scaled by the look's strength (about 6 dp). None with reduced motion.
 pub fn tab_stretch(speed_dp_per_s: f32, reduced: bool) -> f32 {
     if reduced { 0.0 } else { (speed_dp_per_s.abs() * 0.012).min(16.0) * K }
+}
+
+/// Where the two pages are while one is replacing the other (`q` 0 to 1, the spring's place).
+/// The mockup's numbers: the page that comes in slides from the right and fades in over the
+/// first 60%; the one it covers drifts 28% of the width to the left and fades out between 10%
+/// and 90%. Going back plays the same motion the other way. Reduced motion shows the new
+/// page immediately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSlide {
+    pub old_dx: f32,
+    pub old_a: f32,
+    pub new_dx: f32,
+    pub new_a: f32,
+}
+
+pub fn page_slide(q: f32, back: bool, reduced: bool, w: f32) -> PageSlide {
+    let q = q.clamp(0.0, 1.0);
+    if reduced {
+        return PageSlide { old_dx: 0.0, old_a: 0.0, new_dx: 0.0, new_a: 1.0 };
+    }
+    let p = if back { 1.0 - q } else { q };
+    let upper = ((1.0 - p) * w, sstep(0.0, 0.6, p));
+    let lower = (-p * w * 0.28, 1.0 - sstep(0.1, 0.9, p));
+    if back {
+        PageSlide { old_dx: upper.0, old_a: upper.1, new_dx: lower.0, new_a: lower.1 }
+    } else {
+        PageSlide { old_dx: lower.0, old_a: lower.1, new_dx: upper.0, new_a: upper.1 }
+    }
+}
+
+/// A tab's content dissolves in place, using elapsed time and the same smoothstep as page
+/// fades. The incoming page is already visible at the start; loading never waits on motion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabEnter {
+    elapsed: f32,
+}
+
+impl TabEnter {
+    pub const DURATION: f32 = 0.25;
+
+    pub fn start(&mut self) { self.elapsed = 0.0; }
+    pub fn finish(&mut self) { self.elapsed = Self::DURATION; }
+    pub fn is_moving(&self) -> bool { self.elapsed < Self::DURATION }
+
+    pub fn step(&mut self, dt: f32) {
+        self.elapsed = (self.elapsed + dt.max(0.0)).min(Self::DURATION);
+        if Self::DURATION - self.elapsed < 1e-6 {
+            self.finish();
+        }
+    }
+
+    pub fn frame(&self) -> PageSlide {
+        let q = sstep(0.0, Self::DURATION, self.elapsed);
+        PageSlide { old_dx: 0.0, old_a: 1.0 - q, new_dx: 0.0, new_a: lerp(0.5, 1.0, q) }
+    }
+}
+
+impl Default for TabEnter {
+    fn default() -> Self { Self { elapsed: Self::DURATION } }
+}
+
+/// What shows of the bar while it shrinks to the current tab (`mn` 0 whole, 1 shrunk).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarParts {
+    /// The other tabs' icons.
+    pub others: f32,
+    /// Every tab's word.
+    pub labels: f32,
+    /// The shrunk bar's own word.
+    pub word: f32,
+}
+
+pub fn bar_parts(mn: f32) -> BarParts {
+    BarParts { others: 1.0 - sstep(0.0, 0.45, mn), labels: 1.0 - sstep(0.0, 0.5, mn), word: sstep(0.5, 1.0, mn) }
+}
+
+/// The bar's box between the whole bar and the shrunk one. Reduced motion has no in-between.
+pub fn bar_rect(mn: f32, full: [f32; 4], mini: [f32; 4], reduced: bool) -> [f32; 4] {
+    if reduced {
+        return if mn > 0.5 { mini } else { full };
+    }
+    let t = mn.clamp(-0.05, 1.05);
+    [lerp(full[0], mini[0], t), lerp(full[1], mini[1], t), lerp(full[2], mini[2], t), lerp(full[3], mini[3], t)]
 }
 
 /// How many times slower motions run: 1 always in a release build; in a debug build the
@@ -237,6 +326,7 @@ pub struct Motion {
     pub slow: f32,
     /// A spinner is on screen this frame: the next `moving()` is true.
     hold: bool,
+    pub tab_enter: TabEnter,
 }
 
 impl Default for Motion {
@@ -265,6 +355,7 @@ impl Motion {
             // Testing only: HOLO_SLOWMO=10 runs every motion ten times slower (debug builds).
             slow: slowmo_factor(cfg!(debug_assertions), std::env::var("HOLO_SLOWMO").ok().as_deref()),
             hold: false,
+            tab_enter: TabEnter::default(),
         }
     }
 
@@ -313,6 +404,7 @@ impl Motion {
             n.spring.x = n.spring.to;
             n.spring.v = 0.0;
         }
+        self.tab_enter.finish();
     }
 
     /// Aims a channel at `goal`. Classic puts it there at once.
@@ -568,6 +660,7 @@ impl Motion {
                 s.step(dt, reduced);
             }
         }
+        self.tab_enter.step(dt);
         self.step_knobs(dt);
         self.moving()
     }
@@ -578,7 +671,7 @@ impl Motion {
         self.frozen = true;
         let mut left = ms / 1000.0;
         while left > 1e-6 {
-            let h = left.min(MAX_STEP);
+            let h = left.min(ADVANCE_STEP);
             self.step_exact(h);
             left -= h;
         }
@@ -587,7 +680,7 @@ impl Motion {
     /// True while any spring has not settled (or a spinner is on screen): the app keeps drawing
     /// frames while this is so, and none when it is not.
     pub fn moving(&self) -> bool {
-        self.hold || self.springs().any(Spring::is_moving) || self.knobs_moving()
+        self.hold || self.tab_enter.is_moving() || self.springs().any(Spring::is_moving) || self.knobs_moving()
     }
 }
 
@@ -624,7 +717,14 @@ mod tests {
                 s.go(1.0);
                 let (mut x, mut v) = (0.0f32, 0.0f32);
                 for i in 0..400 {
-                    let a = mockup_step(&mut x, &mut v, 1.0, k, c, 1.0 / 60.0, reduced);
+                    // All hosts use the 1/240 s sub-step so 60 Hz and 120 Hz follow the same curve.
+                    let mut a = false;
+                    for _ in 0..4 {
+                        a = mockup_step(&mut x, &mut v, 1.0, k, c, 1.0 / 240.0, reduced);
+                        if !a {
+                            break;
+                        }
+                    }
                     let b = s.step(1.0 / 60.0, reduced);
                     assert_eq!(a, b, "k={k} step {i}");
                     assert!((s.x - x).abs() < 1e-6 && (s.v - v).abs() < 1e-5, "k={k} reduced={reduced} step {i}: {} vs {x}", s.x);
@@ -784,6 +884,66 @@ mod tests {
         assert!((tab_stretch(100000.0, false) - 6.08).abs() < 0.01, "the cap is 16 x 0.38");
         assert_eq!(tab_stretch(-400.0, false), tab_stretch(400.0, false));
         assert_eq!(tab_stretch(400.0, true), 0.0);
+    }
+
+    #[test]
+    fn the_bar_shrink_fades_the_other_tabs_first_and_brings_the_word_in_last() {
+        let p = bar_parts(0.0);
+        assert_eq!((p.others, p.labels, p.word), (1.0, 1.0, 0.0));
+        let p = bar_parts(0.25);
+        assert!(near(p.others, 0.417) && near(p.labels, 0.5) && near(p.word, 0.0), "{p:?}");
+        let p = bar_parts(0.5);
+        assert!(near(p.others, 0.0) && near(p.labels, 0.0) && near(p.word, 0.0));
+        let p = bar_parts(1.0);
+        assert_eq!((p.others, p.labels, p.word), (0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn the_bar_rectangle_goes_from_the_whole_bar_to_the_small_one() {
+        let full = [20.0, 696.0, 350.0, 62.0];
+        let mini = [20.0, 702.0, 62.0, 50.0];
+        assert_eq!(bar_rect(0.0, full, mini, false), full);
+        assert_eq!(bar_rect(1.0, full, mini, false), mini);
+        let m = bar_rect(0.25, full, mini, false);
+        assert!(near(m[0], 20.0) && near(m[1], 697.5) && near(m[2], 278.0) && near(m[3], 59.0), "{m:?}");
+        // Reduced: no morph, it is simply one or the other.
+        assert_eq!(bar_rect(0.25, full, mini, true), full);
+        assert_eq!(bar_rect(0.75, full, mini, true), mini);
+    }
+
+    #[test]
+    fn a_page_comes_in_from_the_right_while_the_old_one_drifts_left_and_fades() {
+        let w = 1000.0;
+        let start = page_slide(0.0, false, false, w);
+        assert_eq!((start.old_dx, start.old_a, start.new_dx, start.new_a), (0.0, 1.0, w, 0.0));
+        let end = page_slide(1.0, false, false, w);
+        assert_eq!((end.old_dx, end.old_a, end.new_dx, end.new_a), (-280.0, 0.0, 0.0, 1.0), "the old one has drifted 28% and gone");
+        let mid = page_slide(0.5, false, false, w);
+        assert!(mid.old_dx < 0.0 && mid.old_dx > -280.0 && mid.new_dx > 0.0 && mid.new_dx < w);
+        assert!(mid.old_a > 0.0 && mid.old_a < 1.0 && mid.new_a > 0.0);
+    }
+
+    #[test]
+    fn going_back_is_the_same_motion_the_other_way() {
+        let w = 1000.0;
+        for q in [0.0, 0.2, 0.5, 0.8, 1.0] {
+            let fwd = page_slide(1.0 - q, false, false, w);
+            let back = page_slide(q, true, false, w);
+            // On Back the page that leaves is the one that came in, and the one that returns is the old one.
+            assert!((back.old_dx - fwd.new_dx).abs() < 1e-3 && (back.old_a - fwd.new_a).abs() < 1e-3);
+            assert!((back.new_dx - fwd.old_dx).abs() < 1e-3 && (back.new_a - fwd.old_a).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn reduced_motion_shows_the_new_page_immediately() {
+        for back in [false, true] {
+            for q in [0.0, 0.4, 1.0] {
+                let s = page_slide(q, back, true, 1000.0);
+                assert_eq!((s.old_dx, s.new_dx), (0.0, 0.0));
+                assert_eq!((s.old_a, s.new_a), (0.0, 1.0));
+            }
+        }
     }
 
 
@@ -1170,5 +1330,30 @@ mod slowmo_tests {
         assert_eq!(slowmo_factor(true, None), 1.0);
         assert_eq!(slowmo_factor(true, Some("fast")), 1.0);
         assert_eq!(slowmo_factor(false, Some("10")), 1.0, "a release build ignores the switch");
+    }
+}
+
+#[cfg(test)]
+mod ios_timing_tests {
+    use super::*;
+
+    #[test]
+    fn iphone_page_and_tab_springs_follow_elapsed_time_at_both_rates() {
+        for preset in [preset::PAGE, preset::TAB_X, preset::MENU, preset::SHEET, preset::TOAST, preset::HUD, preset::MINI, preset::PRESS, preset::SCALE, preset::HOVER, preset::MARK_LIFT] {
+            for reduced in [false, true] {
+                let run = |dt: f32, steps: usize| {
+                    let mut spring = Spring::new(0.0, preset);
+                    spring.go(1.0);
+                    for _ in 0..steps {
+                        spring.step(dt, reduced);
+                    }
+                    (spring.x, spring.v)
+                };
+                let (a, b) = (run(1.0 / 60.0, 15), run(1.0 / 120.0, 30));
+                assert!((a.0 - b.0).abs() < 0.0001 && (a.1 - b.1).abs() < 0.0001, "{preset:?} reduced={reduced}: {a:?} {b:?}");
+                let jitter = run(1.0 / 120.0 + 1e-6, 30);
+                assert!((a.0 - jitter.0).abs() < 0.001 && (a.1 - jitter.1).abs() < 0.01, "{preset:?} reduced={reduced} jitter: {a:?} {jitter:?}");
+            }
+        }
     }
 }

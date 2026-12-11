@@ -5,14 +5,13 @@ use std::collections::VecDeque;
 
 use crate::screens::{content_top, display_controls, display_rows, draw_display_controls, page, Control, Cx, Model, Tab, SIZES};
 use holo_glass::bars::{
-    draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, draw_top_bar_scrolled, search_layout, tab_bar_layout, toast_hit, toast_layout, SearchField, SearchHit, TabBar, TabItem, Toast, ToastHit, TopBar,
+    draw_classic_tab_bar, draw_classic_toast, draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, draw_top_bar_scrolled, search_layout, tab_bar_layout, toast_hit, toast_layout,
+    SearchField, SearchHit, TabBar, TabItem, ToastHit, TopBar,
 };
 use holo_glass::frame_clock::FrameClock;
 use holo_glass::glass_parts::{self as gp, HeaderKind, TextDialog};
 use holo_glass::controls::{capsule, draw_capsule_icons, Glyph};
-use holo_glass::icons::{draw_icon, Icon, LineIcon};
-use holo_glass::palette::Role;
-use holo_glass::ui_parts::label_baseline;
+use holo_glass::icons::{Icon, LineIcon};
 use holo_glass::lists::{draw_list, list_layout, List, ListHit, ListLayout, ListPlace};
 use holo_glass::modal::{in_gesture_strip, route, Route};
 use holo_glass::motion::{Channel, Motion};
@@ -1092,7 +1091,7 @@ impl DemoApp {
             if theme.modern() {
                 draw_tab_bar(&mut ui, &TabBar { items: &items, chosen: tab.index() }, &tab_bar_layout(items.len(), &screen));
             } else {
-                draw_classic_bar(&mut ui, bar_top, tab);
+                draw_classic_tab_bar(&mut ui, &TabBar { items: &items, chosen: tab.index() }, bar_top);
             }
             // A message, above the tab bar.
             if let Some(action) = self.toast_shown {
@@ -1153,49 +1152,5 @@ fn draw_overlay(ui: &mut Ui, model: &Model, list_scroll: f32, native: bool, o: O
             let items = samples::menu_items();
             draw_menu(ui, &Menu { items: &items }, &l, form);
         }
-    }
-}
-
-/// Classic's tab strip, as Holo Manga draws it: a solid strip to the foot of the screen with a
-/// line along its top, the chosen tab marked by a 2 dp accent line, icons and words in the accent
-/// (chosen) or grey.
-fn draw_classic_bar(ui: &mut Ui, top: f32, tab: Tab) {
-    let (pal, d) = (ui.pal(), ui.d());
-    let (w, h) = (ui.screen.w, ui.screen.h);
-    ui.batch.rect(Rect::new(0.0, top, w, h - top), Rgba::hex(pal.bar), 0.0);
-    ui.batch.rect(Rect::new(0.0, top, w, d), Rgba::hex(pal.div), 0.0);
-    let tw = w / Tab::ALL.len() as f32;
-    let em = pal.px(Role::NavLabel, d);
-    for (i, t) in Tab::ALL.iter().enumerate() {
-        let (x0, active) = (i as f32 * tw, *t == tab);
-        let cx = x0 + tw * 0.5;
-        if active {
-            ui.batch.rect(Rect::new(x0, top, tw, 2.0 * d), Rgba::hex(pal.accent), 0.0);
-        }
-        let col = Rgba::hex(if active { pal.accent } else { pal.sub });
-        draw_icon(ui.batch, t.icon(), cx, top + 20.0 * d, 22.0 * d, col, false);
-        let label = t.bar_label(true);
-        let lw = ui.r.measure(label, em, tw - 4.0 * d, pal.weight(Role::NavLabel));
-        ui.r.text(ui.gl, ui.batch, label, x0 + (tw - lw) * 0.5, top + 47.0 * d, em, tw - 4.0 * d, col, pal.weight(Role::NavLabel));
-    }
-}
-
-/// Classic's message, as Holo Manga draws it: a square box in the toast colour with an accent
-/// outline, the words inside and, when there is a button, its word in the accent behind a thin
-/// divider. Appears whole.
-fn draw_classic_toast(ui: &mut Ui, t: &Toast, pill: Rect, action: Option<Rect>, form: f32) {
-    if form <= 0.003 {
-        return;
-    }
-    let (pal, d) = (ui.pal(), ui.d());
-    ui.batch.rect(pill, Rgba::hex(pal.toast).with_alpha(0.95), 0.0);
-    ui.batch.outline(pill, Rgba::hex(pal.accent), 0.0, d);
-    let em = pal.px(Role::Chip, d);
-    let stop = action.map_or(pill.x + pill.w - 14.0 * d, |a| a.x - 8.0 * d);
-    ui.r.text(ui.gl, ui.batch, t.text, pill.x + 14.0 * d, label_baseline(pill.y, pill.h, em), em, (stop - pill.x - 14.0 * d).max(8.0), Rgba::hex(pal.text), pal.weight(Role::Chip));
-    if let (Some(a), Some(label)) = (action, t.action) {
-        ui.batch.line(a.x, a.y + 4.0 * d, a.x, a.y + a.h - 4.0 * d, d, Rgba::hex(pal.accent).with_alpha(0.5));
-        let w = ui.r.measure(label, em, a.w, pal.weight(Role::Button));
-        ui.r.text(ui.gl, ui.batch, label, a.x + (a.w - w) * 0.5, label_baseline(a.y, a.h, em), em, a.w, Rgba::hex(pal.accent), pal.weight(Role::Button));
     }
 }

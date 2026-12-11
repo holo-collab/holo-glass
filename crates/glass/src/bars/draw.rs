@@ -118,12 +118,39 @@ pub fn draw_tab_bar(ui: &mut Ui, t: &TabBar, l: &TabBarLayout) {
         let near = (1.0 - (sel - i as f32).abs()).clamp(0.0, 1.0);
         let mix = |a: f32, b: f32| a + (b - a) * near;
         let col = Rgba([mix(ink.0[0], chosen.0[0]), mix(ink.0[1], chosen.0[1]), mix(ink.0[2], chosen.0[2]), 1.0]);
-        let (icy, wtop) = gp::bar_item_content(cell, d);
         let cx = cell.x + cell.w * 0.5;
-        draw_icon(ui.batch, item.icon, cx, icy, BAR_ICON_FILLED_DP * d, col, kit(pal));
-        let room = (cell.w - 4.0 * d).max(8.0);
-        let tw = ui.r.measure(item.label, em, room, pal.weight(Role::NavLabel));
-        ui.r.text(ui.gl, ui.batch, item.label, cx - tw * 0.5, label_baseline(wtop, gp::BAR_WORD_H_DP * d, em), em, room, col, pal.weight(Role::NavLabel));
+        if item.label.is_empty() {
+            draw_icon(ui.batch, item.icon, cx, cell.y + cell.h * 0.5, BAR_ICON_FILLED_DP * d, col, kit(pal));
+        } else {
+            let (icy, wtop) = gp::bar_item_content(cell, d);
+            draw_icon(ui.batch, item.icon, cx, icy, BAR_ICON_FILLED_DP * d, col, kit(pal));
+            let room = (cell.w - 4.0 * d).max(8.0);
+            let tw = ui.r.measure(item.label, em, room, pal.weight(Role::NavLabel));
+            ui.r.text(ui.gl, ui.batch, item.label, cx - tw * 0.5, label_baseline(wtop, gp::BAR_WORD_H_DP * d, em), em, room, col, pal.weight(Role::NavLabel));
+        }
+    }
+}
+
+/// Classic's tab strip: a solid strip to the foot of the screen with a line along its top,
+/// the chosen tab marked by a 2 dp accent line, icons and words in the accent (chosen) or grey.
+pub fn draw_classic_tab_bar(ui: &mut Ui, t: &TabBar, top: f32) {
+    let (pal, d) = (ui.pal(), ui.d());
+    let (w, h) = (ui.screen.w, ui.screen.h);
+    ui.batch.rect(Rect::new(0.0, top, w, h - top), Rgba::hex(pal.bar), 0.0);
+    ui.batch.rect(Rect::new(0.0, top, w, d), Rgba::hex(pal.div), 0.0);
+    let n = t.items.len().max(1);
+    let tw = w / n as f32;
+    let em = pal.px(Role::NavLabel, d);
+    for (i, item) in t.items.iter().enumerate() {
+        let (x0, active) = (i as f32 * tw, i == t.chosen);
+        let cx = x0 + tw * 0.5;
+        if active {
+            ui.batch.rect(Rect::new(x0, top, tw, 2.0 * d), Rgba::hex(pal.accent), 0.0);
+        }
+        let col = Rgba::hex(if active { pal.accent } else { pal.sub });
+        draw_icon(ui.batch, item.icon, cx, top + 20.0 * d, 22.0 * d, col, false);
+        let lw = ui.r.measure(item.label, em, tw - 4.0 * d, pal.weight(Role::NavLabel));
+        ui.r.text(ui.gl, ui.batch, item.label, x0 + (tw - lw) * 0.5, top + 47.0 * d, em, tw - 4.0 * d, col, pal.weight(Role::NavLabel));
     }
 }
 
@@ -183,7 +210,7 @@ pub fn draw_toast(ui: &mut Ui, t: &Toast, pill: Rect, action: Option<Rect>, form
     let (pal, d) = (ui.pal(), ui.d());
     let from = ui.batch.len();
     let radius = (pill.h * 0.5).min(24.0 * d);
-    glass::glass_surface(ui.batch, pal, d, pill, radius, ui.theme.control_fill(), pal.bg, false);
+    glass::glass_surface(ui.batch, pal, d, pill, radius, ui.theme.control_fill(), pal.bg, true);
     let em = pal.px(Role::Chip, d);
     let stop = action.map_or(pill.x + pill.w - 16.0 * d, |a| a.x - 12.0 * d);
     let room = (stop - (pill.x + 16.0 * d)).max(8.0);
@@ -196,6 +223,9 @@ pub fn draw_toast(ui: &mut Ui, t: &Toast, pill: Rect, action: Option<Rect>, form
         ui.r.text(ui.gl, ui.batch, t.text[x0..x1].trim_end(), pill.x + 16.0 * d, label_baseline(first + i as f32 * lh, lh, em), em, room, glass_ink(pal, false), pal.weight(Role::Chip));
     }
     if let (Some(a), Some(label)) = (action, t.action) {
+        if pal.round && !pal.square && !glass::is_dark(pal) {
+            ui.batch.rect(a, glass::chosen_capsule(pal), a.h * 0.5);
+        }
         let w = ui.r.measure(label, em, a.w, pal.weight(Role::Chip));
         ui.r.text(ui.gl, ui.batch, label, a.x + (a.w - w) * 0.5, label_baseline(a.y, a.h, em), em, a.w, Rgba::hex(pal.accent), pal.weight(Role::Button));
     }
@@ -204,10 +234,29 @@ pub fn draw_toast(ui: &mut Ui, t: &Toast, pill: Rect, action: Option<Rect>, form
     }
 }
 
+/// Classic's message: a square box in the toast colour with an accent outline, the words inside
+/// and, when there is a button, its word in the accent behind a thin divider. Appears whole.
+pub fn draw_classic_toast(ui: &mut Ui, t: &Toast, pill: Rect, action: Option<Rect>, form: f32) {
+    if form <= 0.003 {
+        return;
+    }
+    let (pal, d) = (ui.pal(), ui.d());
+    ui.batch.rect(pill, Rgba::hex(pal.toast).with_alpha(0.95), 0.0);
+    ui.batch.outline(pill, Rgba::hex(pal.accent), 0.0, d);
+    let em = pal.px(Role::Chip, d);
+    let stop = action.map_or(pill.x + pill.w - 14.0 * d, |a| a.x - 8.0 * d);
+    ui.r.text(ui.gl, ui.batch, t.text, pill.x + 14.0 * d, label_baseline(pill.y, pill.h, em), em, (stop - pill.x - 14.0 * d).max(8.0), Rgba::hex(pal.text), pal.weight(Role::Chip));
+    if let (Some(a), Some(label)) = (action, t.action) {
+        ui.batch.line(a.x, a.y + 4.0 * d, a.x, a.y + a.h - 4.0 * d, d, Rgba::hex(pal.accent).with_alpha(0.5));
+        let w = ui.r.measure(label, em, a.w, pal.weight(Role::Button));
+        ui.r.text(ui.gl, ui.batch, label, a.x + (a.w - w) * 0.5, label_baseline(a.y, a.h, em), em, a.w, Rgba::hex(pal.accent), pal.weight(Role::Button));
+    }
+}
+
 // ---- Progress ----
 
 /// Spokes in the kit's indicator.
-pub(super) const SPOKES: usize = 8;
+pub const SPOKES: usize = 8;
 /// Where a spoke starts and how thick it is, as shares of the outer radius.
 const INNER: f32 = 0.30;
 const THICK: f32 = 0.27;
@@ -216,7 +265,7 @@ const HEAD_ALPHA: f32 = 0.60;
 const STEP_ALPHA: f32 = 0.0745;
 const LEAST_ALPHA: f32 = 0.09;
 /// Steps a second of Modern's indicator and of Classic's.
-const MODERN_STEPS_S: f32 = 8.0;
+const MODERN_STEPS_S: f32 = gp::INDICATOR_STEPS_S;
 const CLASSIC_STEPS_S: f32 = 4.0;
 /// The bar's grey: the kit's secondary fill (120, 120, 128) at this strength.
 const TRACK: u32 = 0x787880;
@@ -234,14 +283,14 @@ pub fn head_step(phase: f32, per_s: f32) -> usize {
 }
 
 /// The ink of the kit's indicator on a page of this palette.
-pub(super) fn ink(pal: &Palette) -> u32 {
+pub fn ink(pal: &Palette) -> u32 {
     let l = |sh: u32| (pal.bg >> sh) & 0xFF;
     if l(16) + l(8) + l(0) < 3 * 128 { 0xEBEBF5 } else { 0x3C3C43 }
 }
 
 /// An activity indicator of outer `diameter` (px) centred on (`cx`, `cy`), turned to `phase`:
 /// eight rounded spokes in Modern, eight flat accent squares in Classic. Nothing is allocated.
-pub(super) fn draw_activity(batch: &mut Batch, pal: &Palette, phase: f32, cx: f32, cy: f32, diameter: f32) {
+pub fn draw_activity(batch: &mut Batch, pal: &Palette, phase: f32, cx: f32, cy: f32, diameter: f32) {
     let r = diameter * 0.5;
     if kit(pal) {
         let head = head_step(phase, MODERN_STEPS_S);
@@ -269,8 +318,30 @@ pub(super) fn draw_activity(batch: &mut Batch, pal: &Palette, phase: f32, cx: f3
     }
 }
 
+/// The pull-to-refresh form of the indicator: the first `fill` (0 to 1) of its spokes are lit
+/// as the page is pulled, the rest stay faint. Round in Modern, square in Classic.
+pub fn draw_pull_ring(batch: &mut Batch, pal: &Palette, fill: f32, cx: f32, cy: f32, diameter: f32) {
+    let lit = (fill.clamp(0.0, 1.0) * SPOKES as f32).round() as usize;
+    let r = diameter * 0.5;
+    for i in 0..SPOKES {
+        let a = i as f32 / SPOKES as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        let (c, s) = (a.cos(), a.sin());
+        let strength = if i < lit { HEAD_ALPHA } else { LEAST_ALPHA };
+        if kit(pal) {
+            let w = (r * THICK).max(1.5);
+            let col = over(ink(pal), strength, pal.bg);
+            batch.stroke(cx + c * (r * INNER + w * 0.5), cy + s * (r * INNER + w * 0.5), cx + c * (r - w * 0.5), cy + s * (r - w * 0.5), w, Rgba::hex(col));
+        } else {
+            let side = (r * 0.36).max(2.0);
+            let ring = r - side * 0.5;
+            let col = over(pal.accent, strength / HEAD_ALPHA, pal.bg);
+            batch.rect(Rect::new(cx + c * ring - side * 0.5, cy + s * ring - side * 0.5, side, side), Rgba::hex(col), 0.0);
+        }
+    }
+}
+
 /// A progress bar in `bar` (its height is the bar's), `frac` 0 to 1 done.
-pub(super) fn draw_bar(batch: &mut Batch, pal: &Palette, bar: Rect, frac: f32) {
+pub fn draw_bar(batch: &mut Batch, pal: &Palette, bar: Rect, frac: f32) {
     let frac = frac.clamp(0.0, 1.0);
     if kit(pal) {
         let dark = ink(pal) == 0xEBEBF5;

@@ -248,7 +248,7 @@ pub const CLASSIC_TYPE: TypeScale = TypeScale {
 
 pub const CLASSIC: Palette = Palette {
     bg: 0x0C0C0C,
-    bg_desktop: 0x000000,
+    bg_desktop: 0x0C0C0C,
     bar: 0x141414,
     card: 0x181818,
     raised: 0x181818,
@@ -264,7 +264,7 @@ pub const CLASSIC: Palette = Palette {
     placeholder: 0x222222,
     menu: 0x1A1A1A,
     surface_lo: 0x111111,
-    row_div: 0x1E1E1E,
+    row_div: 0x333333,
     info_bg: 0x132229,
     warn_bg: 0x1E1A12,
     toast: 0x202020,
@@ -499,6 +499,16 @@ pub fn sub_title_room(width: f32, d: f32, right_pad: f32) -> f32 {
     (width - 52.0 * d - right_pad).max(60.0)
 }
 
+/// The key a measured title width is remembered under. The look (round or square) and the
+/// role's size are in it, so switching Classic and Modern on the same screen measures again
+/// instead of reusing the other look's width.
+pub fn title_width_key(kind: &str, title: &str, room: f32, d: f32, round: bool, size_dp: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (kind, title, room.to_bits(), d.to_bits(), round, size_dp.to_bits()).hash(&mut h);
+    h.finish()
+}
+
 fn linear(c: u32, shift: u32) -> f32 {
     let v = ((c >> shift) & 0xFF) as f32 / 255.0;
     if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
@@ -515,8 +525,7 @@ pub fn contrast(a: u32, b: u32) -> f32 {
 }
 
 /// The reader's and the video player's bars: always dark, whatever the look or theme. The glass
-/// is the boards' `rgba(16,20,26,.82)`; the page shows through it a little. (The slider's knob
-/// lens takes its shadow and light from it.)
+/// is the boards' `rgba(16,20,26,.82)`; the page shows through it a little.
 pub const READER: Palette = Palette {
     glass: 0x101010,
     glass_alpha: 0.82,
@@ -525,12 +534,17 @@ pub const READER: Palette = Palette {
     ..MODERN_DARK
 };
 
-/// The light grey of a reader bar's soft words.
+/// The name on a reader bar, and its icons and handle.
+pub const READER_INK: u32 = 0xFFFFFF;
+/// The chapter line and the page count: the light grey that stays above 4.5 to 1 on the bar
+/// over a white page.
 pub const READER_INK_SOFT: u32 = 0xD1D1D6;
-/// The filled part of a slider.
+/// The filled part of a slider (3 to 1 or better on the bar over a white page).
 pub const READER_SLIDER: u32 = 0x0091FF;
 /// The empty part of a slider: white at this strength.
 pub const READER_TRACK_ALPHA: f32 = 0.34;
+/// The Skip intro button's fill, with white words.
+pub const READER_MAIN: u32 = 0x0091FF;
 
 #[cfg(test)]
 mod tests {
@@ -716,14 +730,26 @@ mod tests {
         let c = CLASSIC;
         assert_eq!(
             [c.bg, c.bg_desktop, c.bar, c.card, c.raised, c.div, c.accent, c.on_accent, c.text, c.sub, c.dim, c.green, c.orange, c.red],
-            [0x0C0C0C, 0x000000, 0x141414, 0x181818, 0x181818, 0x262626, 0x33B5E5, 0x000000, 0xF5F5F5, 0x9A9A9A, 0x626262, 0x99CC00, 0xFFBB33, 0xFF4444]
+            [0x0C0C0C, 0x0C0C0C, 0x141414, 0x181818, 0x181818, 0x262626, 0x33B5E5, 0x000000, 0xF5F5F5, 0x9A9A9A, 0x626262, 0x99CC00, 0xFFBB33, 0xFF4444]
         );
         assert_eq!(
             [c.placeholder, c.menu, c.surface_lo, c.row_div, c.info_bg, c.warn_bg, c.toast, c.tooltip, c.switch_off, c.switch_off_knob, c.nav_idle, c.error_text, c.warn_text, c.track],
-            [0x222222, 0x1A1A1A, 0x111111, 0x1E1E1E, 0x132229, 0x1E1A12, 0x202020, 0x2A2A2A, 0x444444, 0x555555, 0xC8C8C8, 0xE57373, 0xE0A040, 0xFFFFFF]
+            [0x222222, 0x1A1A1A, 0x111111, 0x333333, 0x132229, 0x1E1A12, 0x202020, 0x2A2A2A, 0x444444, 0x555555, 0xC8C8C8, 0xE57373, 0xE0A040, 0xFFFFFF]
         );
         assert_eq!([c.r_cover, c.r_card, c.r_button, c.r_sheet], [0.0; 4]);
         assert!(!c.round);
+    }
+
+    #[test]
+    fn a_title_width_is_remembered_per_look() {
+        let k = |round: bool, size: f32| title_width_key("sub", "Appearance", 300.0, 2.0, round, size);
+        assert_eq!(k(true, 22.0), k(true, 22.0));
+        assert_ne!(k(true, 22.0), k(false, 22.0));
+        assert_ne!(k(false, 17.0), k(true, 22.0));
+        assert_ne!(
+            title_width_key("main", "Library", 300.0, 2.0, false, CLASSIC_TYPE.size(PageTitle)),
+            title_width_key("main", "Library", 300.0, 2.0, true, MODERN_TYPE.size(PageTitle)),
+        );
     }
 
     /// Author names on the title page are in the accent colour, on the page (Modern) or on the
@@ -790,5 +816,78 @@ mod tests {
         assert_eq!(over(0x000000, 0.5, 0xFFFFFF), 0x808080);
         assert_eq!(over(0x102030, 1.0, 0xFFFFFF), 0x102030);
         assert_eq!(over(0x102030, 0.0, 0xABCDEF), 0xABCDEF);
+    }
+
+    fn bar_over(page: u32) -> u32 {
+        over(READER.glass, READER.glass_alpha, page)
+    }
+
+    #[test]
+    fn the_reader_glass_is_the_boards_16_20_26_at_82_percent_and_always_dark() {
+        assert_eq!((READER.glass, READER.glass_alpha), (0x101010, 0.82));
+        assert_eq!(READER.glass_ink, READER_INK_SOFT);
+        assert!(contrast(bar_over(0xFFFFFF), 0x000000) > 1.5, "even over white the bar stays dark");
+    }
+
+    #[test]
+    fn the_reader_bar_text_passes_4_5_to_1_over_a_white_page_and_a_black_one() {
+        for (name, page) in [("white", 0xFFFFFF_u32), ("black", 0x000000), ("grey", 0x808080)] {
+            let bar = bar_over(page);
+            for (what, ink) in [("name", READER_INK), ("chapter and numbers", READER_INK_SOFT), ("icons", READER_INK)] {
+                let c = contrast(ink, bar);
+                assert!(c >= 4.5, "{what} on the bar over a {name} page: {c:.2}");
+            }
+            let skip = contrast(0xFFFFFF, READER_MAIN);
+            assert!(skip >= 3.0, "white on the Skip intro button: {skip:.2}");
+        }
+    }
+
+    #[test]
+    fn the_slider_fill_passes_3_to_1_on_the_bar_over_white_and_black() {
+        for (name, page) in [("white", 0xFFFFFF_u32), ("black", 0x000000), ("grey", 0x808080)] {
+            let bar = bar_over(page);
+            let c = contrast(READER_SLIDER, bar);
+            assert!(c >= 3.0, "slider fill on the bar over a {name} page: {c:.2}");
+            let track = over(0xFFFFFF, READER_TRACK_ALPHA, bar);
+            assert!(contrast(track, bar) >= 1.5, "track on the bar over a {name} page");
+            assert!(contrast(0xFFFFFF, bar) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn row_dividers_are_seen_on_the_card_in_every_look() {
+        for (name, p) in [("classic", CLASSIC), ("dark", MODERN_DARK)] {
+            let c = contrast(p.row_div, p.card);
+            assert!(c >= 1.35, "{name}: the row divider {:06X} on the card {:06X} is {c:.2}", p.row_div, p.card);
+        }
+    }
+
+    #[test]
+    fn chip_words_pass_4_5_on_their_own_chip_in_every_look() {
+        for (name, p) in [("classic", CLASSIC), ("dark", MODERN_DARK), ("light", MODERN_LIGHT)] {
+            let chip = over(p.ctl, p.ctl_alpha, p.bg);
+            let c = contrast(crate::glass::chip_rest_ink(&p), chip);
+            assert!(c >= 4.5, "{name}: chip words {:06X} on {chip:06X} are {c:.2}", crate::glass::chip_rest_ink(&p));
+        }
+    }
+
+    #[test]
+    fn classic_controls_meet_wcag_contrast() {
+        assert!(contrast(CLASSIC_DESK.on_main, CLASSIC_DESK.main) >= 4.5, "tick check on Classic accent");
+        assert!(contrast(CLASSIC_DESK.sub, CLASSIC_DESK.card) >= 4.5, "chevrons and clear cross on Classic card");
+        assert!(contrast(CLASSIC_DESK.row_div, CLASSIC_DESK.card) >= 1.25, "nested quiet button border stands out from Classic card");
+    }
+
+    #[test]
+    fn modern_light_text_and_glass_controls_meet_wcag_contrast() {
+        let hint = crate::glass::field_hint_ink(&MODERN_LIGHT);
+        assert!(contrast(hint, MODERN_LIGHT.bg) >= 4.5, "light field hint {hint:06X} on bg");
+        assert!(contrast(hint, MODERN_LIGHT.card) >= 4.5, "light field hint {hint:06X} on card");
+        assert!(contrast(MODERN_LIGHT.error_text, MODERN_LIGHT.card) >= 4.5, "light error_text on card");
+        assert!(contrast(MODERN_LIGHT.warn_text, MODERN_LIGHT.warn_bg) >= 4.5, "light warn_text on warn_bg");
+        let frosted_dark = over(0xF8F8FA, 0.72, 0x000000);
+        let g = crate::glass::glass_ink(&MODERN_LIGHT, false);
+        let g_rgb = (((g.0[0] * 255.0).round() as u32) << 16) | (((g.0[1] * 255.0).round() as u32) << 8) | ((g.0[2] * 255.0).round() as u32);
+        assert!(contrast(g_rgb, frosted_dark) >= 4.5, "glass_ink on light glass over black is {g_rgb:06X} on {frosted_dark:06X}");
     }
 }

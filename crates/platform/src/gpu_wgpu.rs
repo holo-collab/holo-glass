@@ -267,6 +267,8 @@ fn glass(v: VOut, p: vec2<f32>, half_size: vec2<f32>) -> vec4<f32> {
     let big = clamp(h_dp / G_BIG_H, 0.0, 1.0);
     // Large glass (not a lens) is near-opaque: see G_BIG_FROM in the shared table.
     let bigx = smoothstep(G_BIG_FROM, G_BIG_FULL, h_dp) * select(1.0, 0.0, v.params.z > 0.5);
+    // Light bars (the tab bar) ask for the wide frost too, as a negative extra.z (see `Batch::glass_frosted`).
+    let fx = max(bigx, select(max(-v.extra.z, 0.0), 0.0, v.params.z > 0.5));
     let bevel = clamp(G_BEVEL_FRAC * min(v.size.x, v.size.y) / dens, G_BEVEL_MIN, G_BEVEL_MAX) * thick * dens;
     let t = clamp(-d / bevel, 0.0, 1.0);
     let hh = sqrt(2.0 * t - t * t);
@@ -278,7 +280,7 @@ fn glass(v: VOut, p: vec2<f32>, half_size: vec2<f32>) -> vec4<f32> {
         let at = (v.pos.xy - n * bend * G_BEND * thick * mat * dens) / screen.size;
         let sharp = textureSampleLevel(grab, samp, at, 0.0).rgb;
         var soft = textureSampleLevel(backdrop, samp, at, 0.0).rgb;
-        if (bigx > 0.003) {
+        if (fx > 0.003) {
             // Large glass: the blurred page averaged again over a wide disc (inside the glass).
             var wide = soft;
             let reach = G_BIG_FROST * dens;
@@ -288,13 +290,13 @@ fn glass(v: VOut, p: vec2<f32>, half_size: vec2<f32>) -> vec4<f32> {
                 let q = clamp(p + vec2<f32>(cos(an), sin(an)) * reach * sqrt(fk / 16.0), -half_size, half_size) - p;
                 wide += textureSampleLevel(backdrop, samp, at + q / screen.size, 0.0).rgb;
             }
-            soft = mix(soft, wide / 17.0, bigx);
+            soft = mix(soft, wide / 17.0, fx);
         }
         // A lens (v.params.z) keeps what is under it readable: its own, smaller share of blur (v.params.y).
-        g = mix(sharp, soft, mix((G_BLUR_MIX - G_BLUR_RIM * bend) * select(1.0, v.params.y, v.params.z > 0.5), 1.0, bigx));
+        g = mix(sharp, soft, mix((G_BLUR_MIX - G_BLUR_RIM * bend) * select(1.0, v.params.y, v.params.z > 0.5), 1.0, fx));
         let page_c = g;
         g = sat(g, G_SAT);
-        let tint_k = mix(min(v.color.a * (1.0 + G_TINT_BIG * big), G_TINT_CAP), G_BIG_TINT, bigx) * (1.0 - G_TINT_RIM * bend);
+        let tint_k = mix(min(v.color.a * (1.0 + G_TINT_BIG * big), G_TINT_CAP), G_BIG_TINT, max(bigx, G_LIGHT_TINT_SHARE * fx)) * (1.0 - G_TINT_RIM * bend);
         if (mark) {
             // A tab mark is its resting capsule (the page under it, tinted by the capsule's own
             // colour at its own strength) where it is not a lens, and the lens as it becomes one:
@@ -370,7 +372,7 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(page * wash + back.rgb * (1.0 - wash), 1.0) * m;
     }
     if (kind > 1.5) {                                   // glyph
-        return v.color * textureSampleLevel(glyphs, samp, v.uv, 0.0).r;
+        return v.color * textureSampleLevel(glyphs, samp, v.uv / vec2<f32>(textureDimensions(glyphs)), 0.0).r;
     }
     if (kind > 0.5) {                                   // image
         var c = textureSampleLevel(icons, samp, v.uv, 0.0) * v.color.a;
@@ -494,7 +496,7 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -507,7 +509,7 @@ fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -521,7 +523,7 @@ fn vec4_attrs(n: u32) -> Vec<wgpu::VertexAttribute> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pipeline(
+pub fn pipeline(
     device: &wgpu::Device,
     src: &str,
     layouts: &[Option<&wgpu::BindGroupLayout>],
@@ -693,9 +695,23 @@ impl Gl {
 
     /// A chip with no window, drawing RGBA pictures (tests, screenshots); None without one.
     pub fn headless() -> Option<Gl> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        // One at a time: this machine's Vulkan loader and its two drivers (Mesa and NVIDIA) crash or
+        // hang when several threads open an instance and a device together, as the test suite does.
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        // No debug names on objects: with many headless devices made at once (the test suite runs a
+        // dozen threads), the Vulkan loader's vkSetDebugUtilsObjectNameEXT crashed inside
+        // create_device (SIGSEGV in libvulkan.so.1, seen under gdb). Nothing here reads the names.
+        desc.flags.remove(wgpu::InstanceFlags::DEBUG);
+        let instance = wgpu::Instance::new(desc);
         let (_, device, queue) = pollster::block_on(adapter(&instance, None)).ok()?;
         Some(Gl::new(device, queue, wgpu::TextureFormat::Rgba8Unorm))
+    }
+
+    /// Linear-filtering sampler shared by page/video/HDR passes.
+    pub fn smooth_sampler(&self) -> &wgpu::Sampler {
+        &self.smooth
     }
 
     /// Forget what was drawn last frame.
@@ -840,7 +856,23 @@ impl Gl {
 
     /// Draws this frame's work into a picture of its own and reads it back: RGBA, top row
     /// first (tests and screenshots).
-    pub fn capture(&self, (w, h): (u32, u32)) -> Vec<u8> {
+    pub fn capture(&self, size: (u32, u32)) -> Vec<u8> {
+        match self.capture_checked(size) {
+            Ok(px) => px,
+            Err(why) => {
+                eprintln!("capture failed: {why}");
+                vec![0; (size.0 * size.1 * 4) as usize]
+            }
+        }
+    }
+
+    /// `capture`, but a render whose picture could not be read back says so instead of coming back
+    /// as a black picture: it is tried once more, then the reason is returned.
+    pub fn capture_checked(&self, size: (u32, u32)) -> Result<Vec<u8>, String> {
+        self.try_capture(size).or_else(|first| self.try_capture(size).map_err(|second| format!("{first}; again: {second}")))
+    }
+
+    fn try_capture(&self, (w, h): (u32, u32)) -> Result<Vec<u8>, String> {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -867,11 +899,18 @@ impl Gl {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.queue.submit([draw, enc.finish()]);
-        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let tell = mapped.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| *tell.lock().unwrap() = Some(r.map_err(|e| e.to_string())));
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        let data = buf.slice(..).get_mapped_range().map(|v| v.to_vec()).unwrap_or_default();
+        match mapped.lock().unwrap().take() {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(format!("{w}x{h}: the picture could not be read back ({e})")),
+            None => return Err(format!("{w}x{h}: the read-back never finished")),
+        }
+        let data = buf.slice(..).get_mapped_range().map(|v| v.to_vec()).map_err(|e| format!("{w}x{h}: {e}"))?;
         if data.len() < (row * h) as usize {
-            return vec![0; (w * h * 4) as usize];
+            return Err(format!("{w}x{h}: the read-back was short ({} of {} bytes)", data.len(), row * h));
         }
         let bgra = matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
         let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -880,7 +919,7 @@ impl Gl {
                 out.extend_from_slice(&if bgra { [px[2], px[1], px[0], px[3]] } else { [px[0], px[1], px[2], px[3]] });
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -940,12 +979,13 @@ pub fn write(gl: &Gl, t: &Texture, format: Format, x: u32, y: u32, w: u32, h: u3
 }
 
 /// Makes the texture `new_h` tall, keeping its top `old_h` rows.
-pub fn grow(gl: &Gl, t: &mut Texture, format: Format, w: u32, old_h: u32, new_h: u32) {
+pub fn grow(gl: &Gl, t: &mut Texture, format: Format, w: u32, old_h: u32, new_h: u32) -> Result<(), String> {
     let new = texture(gl, format, (w, new_h));
     let mut enc = gl.device.create_command_encoder(&Default::default());
     enc.copy_texture_to_texture(t.tex.as_image_copy(), new.tex.as_image_copy(), wgpu::Extent3d { width: w, height: old_h.min(new_h), depth_or_array_layers: 1 });
     gl.queue.submit([enc.finish()]);
     *t = new;
+    Ok(())
 }
 
 /// Every shape, icon and letter, in one instanced draw per call.
@@ -1150,6 +1190,16 @@ pub fn write_frame(gl: &Gl, t: &PageTile, w: u32, h: u32, rgba: &[u8]) {
 }
 
 impl PageTile {
+    /// Wraps an externally rendered wgpu texture (e.g., an upscaled video frame) as a `PageTile`.
+    pub fn from_texture(gl: &Gl, tex: wgpu::Texture) -> PageTile {
+        PageTile { bind: frame_bind(gl, &tex), tex: Some(tex) }
+    }
+
+    /// Underlying wgpu texture when kept (video/upscaled frame tiles).
+    pub fn texture(&self) -> Option<&wgpu::Texture> {
+        self.tex.as_ref()
+    }
+
     /// Whether this is a video frame's picture (written whole, again and again).
     pub fn is_frame(&self) -> bool {
         self.tex.is_some()

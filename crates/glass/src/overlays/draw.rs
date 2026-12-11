@@ -7,8 +7,8 @@
 use super::grow::{flat_lenses, line_covered, live_of};
 use super::overlay_motion;
 use super::{Alert, AlertLayout, Menu, MenuLayout, Sheet, SheetLayout, TextEntry};
-use crate::controls::{draw_button, Button, ButtonKind, ButtonSize};
-use crate::glass::{self, draw_check, is_dark};
+use crate::controls::{draw_button, draw_secondary_button, Button, ButtonKind, ButtonSize};
+use crate::glass::{self, draw_check};
 use crate::glass_parts::{self as gp, TextDialog};
 use crate::icons::draw_icon;
 use crate::motion::{menu_shape, MENU_DRAWN_FROM};
@@ -25,18 +25,6 @@ fn moves(ui: &Ui) -> bool {
 
 fn screen_rect(ui: &Ui) -> Rect {
     Rect::new(0.0, 0.0, ui.screen.w, ui.screen.h)
-}
-
-/// The kit's Secondary button of an alert: a flat capsule in a neutral grey (no glass, no rim)
-/// with the normal words. It sits on the alert's own glass, where a glass button would show the
-/// page behind the alert.
-fn draw_secondary_button(ui: &mut Ui, rect: Rect, label: &str) {
-    let (pal, d) = (ui.pal(), ui.d());
-    ui.batch.rect(rect, Rgba::hex(if is_dark(pal) { 0x363639 } else { 0xE5E5EA }), rect.h * 0.5);
-    let em = pal.px(Role::Button, d);
-    let room = (rect.w - 8.0 * d).max(8.0);
-    let w = ui.r.measure(label, em, room, pal.weight(Role::Button));
-    ui.r.text(ui.gl, ui.batch, label, rect.x + (rect.w - w) * 0.5, label_baseline(rect.y, rect.h, em), em, room, Rgba::hex(pal.text), pal.weight(Role::Button));
 }
 
 // ---- Sheet ----
@@ -71,7 +59,7 @@ pub fn draw_sheet_with(ui: &mut Ui, s: &Sheet, l: &SheetLayout, form: f32, extra
         if let Some(e) = g.end {
             draw_check(ui.batch, e.x + e.w * 0.5, e.y + e.h * 0.5, 18.0 * d, 2.0 * d, Rgba::hex(pal.accent));
         }
-        let (t, _) = gp::row_baselines_dp(gp::ROW_MIN_TWO_DP, 0);
+        let (t, _) = gp::row_baselines_for_em_dp(row.h / d, 0, tem / d, pal.px(Role::RowDesc, d) / d);
         ui.r.text(ui.gl, ui.batch, name, g.text_x, row.y + t * d, tem, g.text_w, ink, pal.weight(Role::RowTitle));
     }
     if let (Some(c), Some(label)) = (l.cancel, s.cancel) {
@@ -100,10 +88,16 @@ pub fn draw_alert(ui: &mut Ui, a: &Alert, l: &AlertLayout, form: f32) {
     let pad = gp::DIALOG_PAD_DP * d;
     let room = b.w - 2.0 * pad;
     let (tem, bem) = (pal.px(Role::Heading, d), pal.px(Role::Body, d));
-    ui.r.text(ui.gl, ui.batch, a.title, b.x + pad, label_baseline(b.y + pad, 22.0 * d, tem), tem, room, Rgba::hex(pal.text), pal.weight(Role::Heading));
+    let title_lines = wrap_note(ui.r, a.title, tem, room, pal.weight(Role::Heading), 2);
+    for (i, &(x0, x1)) in title_lines.iter().enumerate() {
+        let h = if title_lines.len() > 1 { gp::ALERT_LINE_DP } else { 22.0 };
+        let ty = b.y + (gp::DIALOG_TOP_DP + i as f32 * gp::ALERT_LINE_DP) * d;
+        ui.r.text(ui.gl, ui.batch, a.title[x0..x1].trim_end(), b.x + pad, label_baseline(ty, h * d, tem), tem, room, Rgba::hex(pal.text), pal.weight(Role::Heading));
+    }
+    let extra_title_dp = title_lines.len().saturating_sub(1) as f32 * gp::ALERT_LINE_DP;
     let lines = wrap_note(ui.r, a.message, bem, room, pal.weight(Role::Body), l.lines.max(1));
     for (i, &(x0, x1)) in lines.iter().enumerate() {
-        let top = b.y + (gp::DIALOG_PAD_DP + 22.0 + 6.0) * d + i as f32 * gp::ALERT_LINE_DP * d;
+        let top = b.y + (gp::DIALOG_TOP_DP + 22.0 + extra_title_dp + 6.0) * d + i as f32 * gp::ALERT_LINE_DP * d;
         ui.r.text(ui.gl, ui.batch, a.message[x0..x1].trim_end(), b.x + pad, label_baseline(top, gp::ALERT_LINE_DP * d, bem), bem, room, Rgba::hex(pal.sub), pal.weight(Role::Body));
     }
     // Cancel is the flat grey Secondary, the action the filled capsule. Drawn flat: a lens inside
@@ -131,40 +125,30 @@ pub fn draw_text_entry(ui: &mut Ui, t: &TextEntry, l: &TextDialog, form: f32) {
     let (pal, d) = (ui.pal(), ui.d());
     let from = ui.batch.len();
     glass::draw_scrim(ui.batch, pal, screen_rect(ui));
-    if !pal.square {
-        glass::draw_dialog_frame(ui.batch, pal, d, l.panel, crate::theme::Fill::Solid, pal.bg);
-    } else {
-        ui.batch.rect(l.panel, Rgba::hex(pal.menu), 0.0);
-        ui.batch.outline(l.panel, Rgba::hex(pal.accent).with_alpha(0.55), 0.0, d);
-    }
+    glass::draw_dialog_frame(ui.batch, pal, d, l.panel, crate::theme::Fill::Solid, pal.bg);
     let pad = gp::DIALOG_PAD_DP * d;
     let room = l.panel.w - 2.0 * pad;
     let (tem, bem) = (pal.px(Role::Heading, d), pal.px(Role::Body, d));
-    ui.r.text(ui.gl, ui.batch, t.title, l.panel.x + pad, label_baseline(l.panel.y + pad, 22.0 * d, tem), tem, room, Rgba::hex(pal.text), pal.weight(Role::Heading));
+    let title_lines = wrap_note(ui.r, t.title, tem, room, pal.weight(Role::Heading), 2);
+    for (i, &(x0, x1)) in title_lines.iter().enumerate() {
+        let h = if title_lines.len() > 1 { gp::ALERT_LINE_DP } else { 22.0 };
+        let ty = l.panel.y + (gp::DIALOG_TOP_DP + i as f32 * gp::ALERT_LINE_DP) * d;
+        ui.r.text(ui.gl, ui.batch, t.title[x0..x1].trim_end(), l.panel.x + pad, label_baseline(ty, h * d, tem), tem, room, Rgba::hex(pal.text), pal.weight(Role::Heading));
+    }
+    let extra_title_dp = title_lines.len().saturating_sub(1) as f32 * gp::ALERT_LINE_DP;
     if !t.message.is_empty() {
-        let top = l.panel.y + (gp::DIALOG_PAD_DP + 22.0 + 6.0) * d;
+        let top = l.panel.y + (gp::DIALOG_TOP_DP + 22.0 + extra_title_dp + 6.0) * d;
         let ink = if t.error { pal.error_text } else { pal.sub };
-        for (i, &(x0, x1)) in wrap_note(ui.r, t.message, bem, room, pal.weight(Role::Body), 2).iter().enumerate() {
+        for (i, &(x0, x1)) in wrap_note(ui.r, t.message, bem, room, pal.weight(Role::Body), 4).iter().enumerate() {
             let y = top + i as f32 * gp::ALERT_LINE_DP * d;
             ui.r.text(ui.gl, ui.batch, t.message[x0..x1].trim_end(), l.panel.x + pad, label_baseline(y, gp::ALERT_LINE_DP * d, bem), bem, room, Rgba::hex(ink), pal.weight(Role::Body));
         }
     }
-    if !pal.square {
-        glass::draw_search_field(ui.batch, pal, d, l.field, l.field.h * 0.5, 1.0);
-        draw_secondary_button(ui, l.cancel, t.cancel);
-        flat_lenses(ui, |ui| draw_button(ui, &Button { label: t.go, kind: ButtonKind::Primary, danger: false, size: ButtonSize::Main }, l.ok));
-    } else {
-        // A dark well with the accent line under it; Cancel a flat lighter square.
-        ui.batch.rect(l.field, Rgba::hex(pal.bg), 0.0);
-        ui.batch.rect(Rect::new(l.field.x, l.field.y + l.field.h - 2.0 * d, l.field.w, 2.0 * d), Rgba::hex(pal.accent), 0.0);
-        ui.batch.rect(l.cancel, Rgba::hex(pal.div), 0.0);
-        let em = pal.px(Role::Button, d);
-        let lw = ui.r.measure(t.cancel, em, l.cancel.w, pal.weight(Role::Button));
-        ui.r.text(ui.gl, ui.batch, t.cancel, l.cancel.x + (l.cancel.w - lw) * 0.5, label_baseline(l.cancel.y, l.cancel.h, em), em, l.cancel.w, Rgba::hex(pal.text), pal.weight(Role::Button));
-        draw_button(ui, &Button { label: t.go, kind: ButtonKind::Primary, danger: false, size: ButtonSize::Main }, l.ok);
-    }
+    glass::draw_text_field(ui.batch, pal, d, l.field, l.field.h * 0.5, 1.0);
+    draw_secondary_button(ui, l.cancel, t.cancel);
+    flat_lenses(ui, |ui| draw_button(ui, &Button { label: t.go, kind: ButtonKind::Primary, danger: false, size: ButtonSize::Main }, l.ok));
     // The field's words: what is typed, else the hint in grey.
-    let (words, ink) = if t.text.is_empty() { (t.hint, Rgba::hex(pal.sub)) } else { (t.text, Rgba::hex(pal.text)) };
+    let (words, ink) = if t.text.is_empty() { (t.hint, Rgba::hex(glass::field_hint_ink(pal))) } else { (t.text, Rgba::hex(pal.text)) };
     let x = l.field.x + gp::TEXT_FIELD_PAD_DP * d;
     let fw = (l.field.w - 2.0 * gp::TEXT_FIELD_PAD_DP * d).max(8.0);
     ui.r.text(ui.gl, ui.batch, words, x, label_baseline(l.field.y, l.field.h, bem), bem, fw, ink, pal.weight(Role::Body));
@@ -204,7 +188,7 @@ pub fn draw_menu(ui: &mut Ui, m: &Menu, l: &MenuLayout, grow: f32) {
         if item.rule_before {
             glass::draw_menu_rule(ui.batch, pal, d, g, rect.y - gp::MENU_RULE_DP * d, aa);
         }
-        let ink = if item.danger { Rgba::hex(pal.red) } else { Rgba::hex(pal.text) };
+        let ink = if item.danger { Rgba::hex(if glass::is_dark(pal) { pal.red } else { pal.error_text }) } else { Rgba::hex(pal.text) };
         let col = ink.with_alpha(ink.0[3] * aa);
         let mut x = rect.x + 16.0 * d;
         if let Some(icon) = item.icon {

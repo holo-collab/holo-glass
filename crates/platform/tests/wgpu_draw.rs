@@ -71,7 +71,7 @@ fn a_grown_atlas_keeps_its_pixels() {
     let Some(gl) = gl() else { return };
     let (mut icons, glyphs) = atlases(&gl);
     gpu::write(&gl, &icons, Format::Rgba8, 0, 0, 4, 4, &[0, 0, 255, 255].repeat(16));
-    gpu::grow(&gl, &mut icons, Format::Rgba8, 64, 64, 128);
+    gpu::grow(&gl, &mut icons, Format::Rgba8, 64, 64, 128).unwrap();
     let mut b = Batch::new();
     b.image(Rect::new(0.0, 0.0, 16.0, 16.0), [0.0, 0.0, 4.0 / 64.0, 4.0 / 128.0], 0.0, 1.0);
     gl.begin_frame();

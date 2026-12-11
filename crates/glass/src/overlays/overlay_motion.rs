@@ -25,7 +25,7 @@ fn is_dim(i: &Instance, w: f32, h: f32) -> bool {
 }
 
 /// The box round everything but the dim: (left, top, right, bottom).
-fn bounds(items: &[Instance], w: f32, h: f32) -> Option<[f32; 4]> {
+pub fn bounds(items: &[Instance], w: f32, h: f32) -> Option<[f32; 4]> {
     let mut b: Option<[f32; 4]> = None;
     for i in items.iter().filter(|i| !is_dim(i, w, h) && i.rect[2] > 0.0 && i.rect[3] > 0.0) {
         let r = [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]];
@@ -69,7 +69,7 @@ fn is_body(i: &Instance, b: [f32; 4]) -> bool {
 }
 
 /// The overlay has a body of real (blurring) glass: the page shows through it.
-fn has_glass_body(items: &[Instance], b: [f32; 4]) -> bool {
+pub fn has_glass_body(items: &[Instance], b: [f32; 4]) -> bool {
     items.iter().any(|i| is_real_glass(i) && is_body(i, b))
 }
 

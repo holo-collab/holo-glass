@@ -8,7 +8,10 @@ use crate::screen::Screen;
 use holo_glass_draw::Rect;
 
 mod draw;
-pub use draw::{draw_progress, draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, draw_top_bar_scrolled, head_step, spoke_alpha};
+pub use draw::{
+    draw_activity, draw_bar, draw_classic_tab_bar, draw_classic_toast, draw_progress, draw_pull_ring, draw_search_field, draw_tab_bar, draw_toast, draw_top_bar, draw_top_bar_scrolled, head_step,
+    ink, spoke_alpha, SPOKES,
+};
 
 #[cfg(test)]
 mod tests;
@@ -77,6 +80,11 @@ pub struct TabBarLayout {
 /// inset.
 pub fn tab_bar_layout(n: usize, screen: &Screen) -> TabBarLayout {
     TabBarLayout { bar: gp::tab_bar(screen.w, screen.h, screen.bot_ins, screen.d), n }
+}
+
+/// Classic's flat full-width bar resting on the bottom inset.
+pub fn flat_tab_bar_layout(n: usize, screen: &Screen) -> TabBarLayout {
+    TabBarLayout { bar: gp::flat_tab_bar(screen.w, screen.h, screen.bot_ins, screen.d), n }
 }
 
 impl TabBarLayout {

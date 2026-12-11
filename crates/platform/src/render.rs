@@ -13,6 +13,94 @@ use holo_glass_draw::slots::SlotPool;
 use holo_glass_draw::text::{layout_line, shorten_keeping_end};
 use holo_glass_draw::{Rect, Rgba};
 
+/// One line of writing as drawn this frame (pixels): the words, where they start, the baseline,
+/// the size and the laid-out width. Collected only between `text_log_start` and `text_log_stop`
+/// (the iPhone test script's "tap by name" reads it); otherwise nothing is kept.
+#[derive(Clone, Debug)]
+pub struct DrawnText {
+    pub text: String,
+    pub x: f32,
+    pub baseline: f32,
+    pub em_px: f32,
+    pub width: f32,
+    pub max_w: f32,
+    pub truncated: bool,
+}
+
+thread_local! {
+    static TEXT_LOG: std::cell::RefCell<Option<Vec<DrawnText>>> = const { std::cell::RefCell::new(None) };
+    /// How many lines were logged when the overlays (sheets, menus, questions) began to be drawn.
+    static TEXT_MARK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The overlays start here: lines logged from now on stand over the page.
+pub fn text_log_mark() {
+    TEXT_LOG.with(|l| {
+        if let Some(v) = l.borrow().as_ref() {
+            TEXT_MARK.with(|m| m.set(Some(v.len())));
+        }
+    });
+}
+
+/// Starts (or restarts, emptied) collecting the lines drawn from now on.
+pub fn text_log_start() {
+    TEXT_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+}
+
+/// The lines collected so far; collecting goes on, emptied. Empty when it was never started.
+pub fn text_log_take() -> Vec<DrawnText> {
+    TEXT_MARK.with(|m| m.set(None));
+    TEXT_LOG.with(|l| l.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default())
+}
+
+/// Where the overlays began in the lines last taken (None: no overlay pass this frame). Read before `text_log_take`.
+pub fn text_log_overlay_from() -> Option<usize> {
+    TEXT_MARK.with(|m| m.get())
+}
+
+pub fn text_log_stop() {
+    TEXT_LOG.with(|l| *l.borrow_mut() = None);
+}
+
+/// Switches for testing the letter atlas on a real phone. Built in only with the `debug-props`
+/// feature (never in a normal build), and only on Android: they are system properties, read once
+/// when the renderer is made. `debug.holo.atlas_start` is the starting side of the letter atlas in
+/// pixels (256 makes ordinary pages grow it), `debug.holo.atlas_cap` the tallest it may grow, and
+/// `debug.holo.atlas_fail` = 1 makes every growth report a failure.
+mod debug_props {
+    #[derive(Default)]
+    pub struct Props {
+        pub atlas_start: Option<u32>,
+        pub atlas_cap: Option<u32>,
+        pub atlas_fail: bool,
+    }
+
+    #[cfg(all(feature = "debug-props", target_os = "android"))]
+    fn prop(name: &str) -> Option<String> {
+        let key = std::ffi::CString::new(name).ok()?;
+        let mut buf = [0 as std::os::raw::c_char; 92];
+        let n = unsafe { libc::__system_property_get(key.as_ptr(), buf.as_mut_ptr()) };
+        if n <= 0 {
+            return None;
+        }
+        let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+        Some(s).filter(|s| !s.is_empty())
+    }
+
+    #[cfg(all(feature = "debug-props", target_os = "android"))]
+    pub fn read() -> Props {
+        let num = |n: &str| prop(n).and_then(|v| v.parse::<u32>().ok()).filter(|v| *v >= 64);
+        let p = Props { atlas_start: num("debug.holo.atlas_start"), atlas_cap: num("debug.holo.atlas_cap"), atlas_fail: prop("debug.holo.atlas_fail").is_some_and(|v| v == "1") };
+        log::warn!("debug props: atlas_start {:?} atlas_cap {:?} atlas_fail {}", p.atlas_start, p.atlas_cap, p.atlas_fail);
+        p
+    }
+
+    #[cfg(not(all(feature = "debug-props", target_os = "android")))]
+    pub fn read() -> Props {
+        Props::default()
+    }
+}
+
 /// Texture sizes, set by each app.
 #[derive(Clone, Copy, Debug)]
 pub struct RendererConfig {
@@ -42,6 +130,45 @@ struct GlyphSlot {
     h: f32,
     left: f32,
     top: f32,
+    /// The size it was made at (to make it again when the atlas is repacked) and the frame it
+    /// was last drawn in.
+    px: f32,
+    last: u64,
+}
+
+/// For tests that draw frames and then read a picture or a log. Letters are made under a time
+/// budget per frame, so a fixed count of frames can end with words still waiting on a busy
+/// machine. Draws at least `min` frames, then more until `frame` (which draws one frame and says
+/// whether the renderer still wants another, `Renderer::wants_redraw`) says no. Fails loudly,
+/// naming the test, if it never settles. Returns the number of frames drawn.
+#[doc(hidden)]
+pub fn settle_frames(min: usize, mut frame: impl FnMut(usize) -> bool) -> usize {
+    const EXTRA: usize = 600;
+    for n in 0..min + EXTRA {
+        let more = frame(n);
+        if n + 1 >= min && !more {
+            return n + 1;
+        }
+    }
+    let t = std::thread::current();
+    panic!("test {}: the renderer still asked for another frame after {} frames", t.name().unwrap_or("?"), min + EXTRA);
+}
+
+/// What makes a texture taller; it gives the reason when it cannot.
+pub type GrowFn = fn(&Gl, &mut gpu::Texture, Format, u32, u32, u32) -> Result<(), String>;
+
+/// The tallest the letter atlas grows, however much the chip allows.
+const GLYPH_ATLAS_MAX_H: u32 = 8192;
+
+/// How full the letter atlas is, for measuring and for tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphAtlasStats {
+    pub size: (u32, u32),
+    /// Letters held (not counting spaces).
+    pub letters: usize,
+    /// The area of the letters' pictures, in pixels, and their share of the atlas (0..1).
+    pub used_px: u64,
+    pub fill: f32,
 }
 
 struct Atlas {
@@ -58,7 +185,7 @@ impl Atlas {
         Atlas { tex: gpu::texture(gl, format, (w, h)), format, packer: ShelfPacker::new(w, h), full: false }
     }
 
-    /// Copy `pixels` in; returns normalised uv, or `None` (and marks full).
+    /// Copy `pixels` in; returns the letter's texel box, or `None` (and marks full).
     fn put(&mut self, gl: &Gl, w: u32, h: u32, pixels: &[u8]) -> Option<[f32; 4]> {
         if self.full {
             return None;
@@ -68,9 +195,9 @@ impl Atlas {
             return None;
         };
         gpu::write(gl, &self.tex, self.format, x, y, w, h, pixels);
-        let (sw, sh) = self.packer.size();
-        let (sw, sh) = (sw as f32, sh as f32);
-        Some([x as f32 / sw, y as f32 / sh, (x + w) as f32 / sw, (y + h) as f32 / sh])
+        // In texels, not fractions: the shader divides by the picture's size, so a taller atlas
+        // changes no letter already queued or kept (a page sliding away, a panel closing).
+        Some([x as f32, y as f32, (x + w) as f32, (y + h) as f32])
     }
 }
 
@@ -87,6 +214,14 @@ pub struct Renderer {
     cfg: RendererConfig,
     glyphs: Atlas,
     glyph_keys: HashMap<(char, u32, Weight), Option<GlyphSlot>>,
+    /// The tallest the letter atlas may grow (the chip's limit, or `GLYPH_ATLAS_MAX_H`).
+    glyph_max_h: u32,
+    /// Makes a texture taller (replaceable so a test can report a failure).
+    grower: GrowFn,
+    /// Counts frames, to know which letters were drawn lately.
+    frame: u64,
+    /// The atlas filled up at its tallest last frame: make room before this frame's first letter.
+    evict_pending: bool,
     /// One set per weight, loaded the first time that weight is drawn.
     fonts: [Option<FontSet>; 4],
     last_log: Instant,
@@ -156,6 +291,10 @@ pub fn press_patch(items: &[holo_glass_draw::batch::Instance], rect: [f32; 4], p
 
 impl Renderer {
     pub fn new(gl: &Gl, mut cfg: RendererConfig) -> Renderer {
+        let debug = debug_props::read();
+        if let Some(n) = debug.atlas_start {
+            cfg.glyph_atlas = (n, n);
+        }
         // The store never grows past what this graphics chip can hold in one picture.
         cfg.image_atlas_max_h = cfg.image_atlas_max_h.min(gpu::max_texture_size(gl)).max(cfg.image_atlas.1);
         Renderer {
@@ -166,6 +305,10 @@ impl Renderer {
             icon_h: cfg.image_atlas.1,
             icon_asked: (0, 0),
             icon_asked_last: (0, 0),
+            glyph_max_h: debug.atlas_cap.unwrap_or(GLYPH_ATLAS_MAX_H).min(gpu::max_texture_size(gl)).max(cfg.glyph_atlas.1),
+            grower: if debug.atlas_fail { |_, _, _, _, _, _| Err("forced by debug.holo.atlas_fail".to_string()) } else { gpu::grow },
+            frame: 0,
+            evict_pending: false,
             cfg,
             glyph_keys: HashMap::new(),
             // Regular is needed by every screen (and for line heights): load it now.
@@ -211,12 +354,44 @@ impl Renderer {
         if let Some(slots) = self.icon_slots.as_mut() {
             slots.begin_frame();
         }
-        if self.glyphs.full {
-            log::info!("glyph atlas full, reset");
-            self.glyphs.packer.reset();
-            self.glyphs.full = false;
-            self.glyph_keys.clear();
+        self.frame += 1;
+        // Only at the tallest size: the first letter of this frame makes room (it needs the chip).
+        self.evict_pending = self.glyphs.full;
+    }
+
+    /// The letter atlas is as tall as it may be and full: keep the letters drawn in the last frame
+    /// and as many of the next most recent as fill half the atlas, and pack them again from the top.
+    /// The rest are made again when they are next needed.
+    fn evict_glyphs(&mut self, gl: &Gl) {
+        let (w, h) = self.glyphs.packer.size();
+        let room = (w as u64 * h as u64) / 2;
+        let mut all: Vec<((char, u32, Weight), Option<GlyphSlot>)> = self.glyph_keys.drain().collect();
+        all.sort_by_key(|(_, s)| std::cmp::Reverse(s.map_or(u64::MAX, |g| g.last)));
+        self.glyphs.packer.reset();
+        self.glyphs.full = false;
+        // Blank the picture first: what the old letters left between the new ones would be
+        // sampled at the edges of the new letters (faint boxes, cut tails).
+        gpu::write(gl, &self.glyphs.tex, Format::R8, 0, 0, w, h, &vec![0u8; w as usize * h as usize]);
+        let (mut area, mut kept, total) = (0u64, 0usize, all.len());
+        for (key, slot) in all {
+            let Some(old) = slot else {
+                self.glyph_keys.insert(key, None);
+                continue;
+            };
+            let a = (old.w as u64 + 1) * (old.h as u64 + 1);
+            if old.last + 1 < self.frame && area + a > room {
+                continue;
+            }
+            let Some(fonts) = self.fonts[key.2 as usize].as_ref() else { continue };
+            let Some(g) = fonts.raster(key.0, old.px) else { continue };
+            let Some(uv) = self.glyphs.put(gl, g.w, g.h, &g.coverage) else { continue };
+            area += a;
+            kept += 1;
+            self.glyph_keys.insert(key, Some(GlyphSlot { uv, last: old.last, ..old }));
         }
+        self.glyphs.full = false;
+        self.evict_pending = false;
+        log::info!("glyph atlas full at {w}x{h}: kept {kept} of {total} letters");
     }
 
     /// True when something was skipped this frame and another frame is needed.
@@ -261,7 +436,10 @@ impl Renderer {
         if need <= self.icon_h {
             return;
         }
-        gpu::grow(gl, &mut self.icons.tex, Format::Rgba8, self.cfg.image_atlas.0, self.icon_h, need);
+        if let Err(why) = gpu::grow(gl, &mut self.icons.tex, Format::Rgba8, self.cfg.image_atlas.0, self.icon_h, need) {
+            log::warn!("icon atlas could not grow ({why}); it stays {}x{}", self.cfg.image_atlas.0, self.icon_h);
+            return;
+        }
         log::info!("icon atlas grown {}x{} -> {}x{need} for {count} icons", self.cfg.image_atlas.0, self.icon_h, self.cfg.image_atlas.0);
         self.icon_h = need;
         if let Some(p) = self.icon_slots.as_mut() {
@@ -396,6 +574,19 @@ impl Renderer {
         let line = layout_line(s, px, max_w, fonts);
         let size_key = (px * 2.0).round() as u32;
         let width = line.width + spacing_px * line.glyphs.len().saturating_sub(1) as f32;
+        TEXT_LOG.with(|l| {
+            if let Some(v) = l.borrow_mut().as_mut() {
+                v.push(DrawnText {
+                    text: s.to_string(),
+                    x,
+                    baseline,
+                    em_px,
+                    width,
+                    max_w,
+                    truncated: line.truncated,
+                });
+            }
+        });
         // Out of time this frame and this line needs new letters: next frame.
         if self.spent_glyphs >= self.glyph_budget
             && line.glyphs.iter().any(|&(c, _)| !self.glyph_keys.contains_key(&(c, size_key, weight)))
@@ -403,21 +594,24 @@ impl Renderer {
             self.redraw = true;
             return width;
         }
+        if self.evict_pending {
+            self.evict_glyphs(gl);
+        }
         for (n, &(c, gx)) in line.glyphs.iter().enumerate() {
             let key = (c, size_key, weight);
-            let slot = match self.glyph_keys.get(&key) {
-                Some(slot) => *slot,
+            let frame = self.frame;
+            let slot = match self.glyph_keys.get_mut(&key) {
+                Some(slot) => {
+                    if let Some(g) = slot {
+                        g.last = frame;
+                    }
+                    *slot
+                }
                 None => {
                     let t = Instant::now();
-                    let fonts = self.fonts[weight as usize].as_ref().expect("loaded above");
-                    let slot = match fonts.raster(c, px) {
-                        None => Some(None),
-                        Some(g) => self.glyphs.put(gl, g.w, g.h, &g.coverage).map(|uv| {
-                            Some(GlyphSlot { uv, w: g.w as f32, h: g.h as f32, left: g.left, top: g.top })
-                        }),
-                    };
+                    let made = self.make_glyph(gl, c, px, weight);
                     self.spent_glyphs += t.elapsed();
-                    match slot {
+                    match made {
                         Some(slot) => {
                             self.glyph_keys.insert(key, slot);
                             slot
@@ -435,6 +629,66 @@ impl Renderer {
             }
         }
         line.width + spacing_px * line.glyphs.len().saturating_sub(1) as f32
+    }
+
+    /// A letter's picture in the atlas. `Some(None)` is a letter with nothing to draw (a space, or
+    /// one too big for the atlas); `None` is no room even at the tallest size (this frame only: the
+    /// next frame's first letter makes room).
+    fn make_glyph(&mut self, gl: &Gl, c: char, px: f32, weight: Weight) -> Option<Option<GlyphSlot>> {
+        let fonts = self.fonts[weight as usize].as_ref().expect("loaded above");
+        let Some(g) = fonts.raster(c, px) else { return Some(None) };
+        let (aw, _) = self.glyphs.packer.size();
+        if g.w > aw || g.h > self.glyph_max_h {
+            return Some(None);
+        }
+        let mut uv = self.glyphs.put(gl, g.w, g.h, &g.coverage);
+        while uv.is_none() && self.grow_glyphs(gl) {
+            uv = self.glyphs.put(gl, g.w, g.h, &g.coverage);
+        }
+        uv.map(|uv| Some(GlyphSlot { uv, w: g.w as f32, h: g.h as f32, left: g.left, top: g.top, px, last: self.frame }))
+    }
+
+    /// The letter atlas is full and may still grow: twice as tall (up to its limit), what it holds
+    /// kept where it is. Letters point at texels, so none already queued, remembered or held by a page
+    /// that is sliding away needs touching.
+    fn grow_glyphs(&mut self, gl: &Gl) -> bool {
+        let (w, old_h) = self.glyphs.packer.size();
+        if old_h >= self.glyph_max_h {
+            return false;
+        }
+        let new_h = (old_h * 2).min(self.glyph_max_h);
+        if let Err(why) = (self.grower)(gl, &mut self.glyphs.tex, Format::R8, w, old_h, new_h) {
+            // The old texture is untouched: stay at this size for good, and repack in place when it fills
+            // (the same path as at the tallest size), so no letter is ever drawn from a blank picture.
+            log::warn!("glyph atlas could not grow {w}x{old_h} -> {w}x{new_h} ({why}); it stays {w}x{old_h} and repacks in place");
+            self.glyph_max_h = old_h;
+            return false;
+        }
+        self.glyphs.packer.grow(new_h);
+        self.glyphs.full = false;
+        log::info!("glyph atlas grown {w}x{old_h} -> {w}x{new_h}");
+        true
+    }
+
+    /// How full the letter atlas is.
+    pub fn glyph_atlas_stats(&self) -> GlyphAtlasStats {
+        let size = self.glyphs.packer.size();
+        let (mut used, mut n) = (0u64, 0usize);
+        for g in self.glyph_keys.values().flatten() {
+            used += g.w as u64 * g.h as u64;
+            n += 1;
+        }
+        GlyphAtlasStats { size, letters: n, used_px: used, fill: used as f32 / (size.0 as f32 * size.1 as f32) }
+    }
+
+    /// Tests only: how the letter atlas is made taller (a double that reports a failure).
+    pub fn set_atlas_grower(&mut self, f: GrowFn) {
+        self.grower = f;
+    }
+
+    /// Tests only: the tallest the letter atlas may grow.
+    pub fn set_glyph_atlas_max_h(&mut self, h: u32) {
+        self.glyph_max_h = h.max(self.glyphs.packer.size().1);
     }
 
     pub fn draw(&mut self, gl: &Gl, batch: &Batch, screen: (i32, i32)) {
@@ -632,5 +886,34 @@ mod press_tests {
         let b = glass_batch();
         let press = GlassPress { scale: 1.0, ..GlassPress::default() };
         assert!(press_patch(b.instances(), [20.0, 20.0, 120.0, 60.0], &press).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "wgpu"))]
+mod text_log_tests {
+    use super::*;
+
+    #[test]
+    fn a_normal_run_records_no_words_and_a_logged_run_records_them_with_their_places() {
+        let Some(gl) = Gl::headless() else { return eprintln!("no graphics card: skipped") };
+        let mut r = Renderer::new(&gl, RendererConfig::LAUNCHER);
+        r.load_fonts();
+        let mut b = Batch::new();
+        text_log_stop();
+        r.text(&gl, &mut b, "Library", 10.0, 40.0, 16.0, 300.0, Rgba::hex(0xffffff), Weight::Regular);
+        assert!(text_log_take().is_empty(), "nothing is kept unless asked");
+        text_log_start();
+        let w = r.text(&gl, &mut b, "Library", 10.0, 40.0, 16.0, 300.0, Rgba::hex(0xffffff), Weight::Regular);
+        text_log_mark();
+        r.text(&gl, &mut b, "Sheet", 10.0, 80.0, 16.0, 300.0, Rgba::hex(0xffffff), Weight::Regular);
+        assert_eq!(text_log_overlay_from(), Some(1), "lines after the mark are the overlay's");
+        let got = text_log_take();
+        assert_eq!(got.len(), 2);
+        assert_eq!(text_log_overlay_from(), None);
+        assert_eq!((got[0].text.as_str(), got[0].x, got[0].baseline, got[0].width), ("Library", 10.0, 40.0, w));
+        assert!(text_log_take().is_empty(), "taking empties it");
+        text_log_stop();
+        r.text(&gl, &mut b, "More", 10.0, 40.0, 16.0, 300.0, Rgba::hex(0xffffff), Weight::Regular);
+        assert!(text_log_take().is_empty(), "stopped means nothing is kept");
     }
 }

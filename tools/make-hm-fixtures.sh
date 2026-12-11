@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Draws every kit sample with Holo Manga's own functions, in a throwaway plain copy of Holo Manga at
-# cdd0338 made OUTSIDE its repository, and writes the pictures and instance lists to fixtures/hm.
+# HEAD made OUTSIDE its repository, and writes the pictures and instance lists to fixtures/hm.
 # Nothing is written to Holo Manga's repository; the script checks that at the end.
 set -euo pipefail
 KIT="$(cd "$(dirname "$0")/.." && pwd)"
 HM=/home/debian/manga-reader-rs
-W=/home/debian/holo-glass-work/hm-cdd0338
+W=/home/debian/holo-glass-work/hm-head
 source "$HOME/.cargo/env"
 
 status_before="$(git -C "$HM" status --porcelain)"
@@ -14,7 +14,7 @@ head_before="$(git -C "$HM" rev-parse HEAD)"
 # 1. A plain copy: no git link, nothing written to Holo Manga's repository.
 rm -rf "$W"
 mkdir -p "$W"
-git -C "$HM" archive cdd0338 | tar -x -C "$W"
+git -C "$HM" archive HEAD | tar -x -C "$W"
 
 # 2. The kit's portable sample files and the exporter go into the copy.
 cp "$KIT/crates/glass/src/samples/values.rs" "$W/crates/ui/src/kit_values.rs"
@@ -36,7 +36,7 @@ mod kit_page;
 mod kit_fixtures;
 RS
 printf '\nimage = { version = "0.25", default-features = false, features = ["png"] }\n' >> "$W/crates/ui/Cargo.toml"
-# The exporter needs these two private functions of the copy.
+# The exporter needs these private items of the copy.
 sed -i 's/^fn draw_row_cards_at(/pub(crate) fn draw_row_cards_at(/' "$W/crates/ui/src/draw_ui.rs"
 
 # 4. Build and run in the copy, with its build folder under the scratch area.

@@ -61,21 +61,38 @@ pub fn write(gl: &Gl, t: &Texture, format: Format, x: u32, y: u32, w: u32, h: u3
     }
 }
 
-/// Makes the texture `new_h` tall, keeping its top `old_h` rows.
-pub fn grow(gl: &Gl, t: &mut Texture, format: Format, w: u32, old_h: u32, new_h: u32) {
+/// Makes the texture `new_h` tall, keeping its top `old_h` rows. When the copy cannot be made (the
+/// framebuffer that reads the old texture is not complete, or the chip reports an error) the old
+/// texture is left as it was and the reason comes back.
+pub fn grow(gl: &Gl, t: &mut Texture, format: Format, w: u32, old_h: u32, new_h: u32) -> Result<(), String> {
     unsafe {
+        while gl.get_error() != glow::NO_ERROR {}
         let old = t.0;
         let new = texture(gl, format, (w, new_h)).0;
         // Copy the old pixels across through a framebuffer that reads the old texture.
         let fbo = gl.create_framebuffer().expect("framebuffer");
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
         gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(old), 0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(new));
-        gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w as i32, old_h as i32);
+        let status = gl.check_framebuffer_status(glow::READ_FRAMEBUFFER);
+        let mut failed = if status != glow::FRAMEBUFFER_COMPLETE { Some(format!("framebuffer status {status:#x}")) } else { None };
+        if failed.is_none() {
+            gl.bind_texture(glow::TEXTURE_2D, Some(new));
+            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w as i32, old_h as i32);
+            let e = gl.get_error();
+            if e != glow::NO_ERROR {
+                failed = Some(format!("GL error {e:#x}"));
+            }
+        }
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
         gl.delete_framebuffer(fbo);
+        if let Some(why) = failed {
+            gl.delete_texture(new);
+            while gl.get_error() != glow::NO_ERROR {}
+            return Err(why);
+        }
         gl.delete_texture(old);
         t.0 = new;
+        Ok(())
     }
 }
 
@@ -188,6 +205,8 @@ vec4 glass(vec2 p, vec2 half_size) {
     float big = clamp(h_dp / G_BIG_H, 0.0, 1.0);
     // Large glass (not a lens) is near-opaque: see G_BIG_FROM in the shared table.
     float bigx = smoothstep(G_BIG_FROM, G_BIG_FULL, h_dp) * ((v_params.z > 0.5) ? 0.0 : 1.0);
+    // Light bars (the tab bar) ask for the wide frost too, as a negative v_extra.z (see `Batch::glass_frosted`).
+    float fx = max(bigx, (v_params.z > 0.5) ? 0.0 : max(-v_extra.z, 0.0));
     float bevel = clamp(G_BEVEL_FRAC * min(v_size.x, v_size.y) / dens, G_BEVEL_MIN, G_BEVEL_MAX) * thick * dens;
     float t = clamp(-d / bevel, 0.0, 1.0);
     float hh = sqrt(2.0 * t - t * t);
@@ -201,7 +220,7 @@ vec4 glass(vec2 p, vec2 half_size) {
         vec2 at = vec2(top.x, u_screen.y - top.y) / u_screen;
         vec3 sharp = texture(u_grab, at).rgb;
         vec3 soft = texture(u_backdrop, at).rgb;
-        if (bigx > 0.003) {
+        if (fx > 0.003) {
             // Large glass: the blurred page averaged again over a wide disc (inside the glass).
             vec3 wide = soft;
             float reach = G_BIG_FROST * dens;
@@ -211,13 +230,13 @@ vec4 glass(vec2 p, vec2 half_size) {
                 vec2 q = clamp(p + vec2(cos(an), sin(an)) * reach * sqrt(fk / 16.0), -half_size, half_size) - p;
                 wide += texture(u_backdrop, vec2(top.x + q.x, u_screen.y - (top.y + q.y)) / u_screen).rgb;
             }
-            soft = mix(soft, wide / 17.0, bigx);
+            soft = mix(soft, wide / 17.0, fx);
         }
         // A lens (v_params.z) keeps what is under it readable: its own, smaller share of blur (v_params.y).
-        g = mix(sharp, soft, mix((G_BLUR_MIX - G_BLUR_RIM * bend) * ((v_params.z > 0.5) ? v_params.y : 1.0), 1.0, bigx));
+        g = mix(sharp, soft, mix((G_BLUR_MIX - G_BLUR_RIM * bend) * ((v_params.z > 0.5) ? v_params.y : 1.0), 1.0, fx));
         vec3 page_c = g;
         g = sat(g, G_SAT);
-        float tint_k = mix(min(v_color.a * (1.0 + G_TINT_BIG * big), G_TINT_CAP), G_BIG_TINT, bigx) * (1.0 - G_TINT_RIM * bend);
+        float tint_k = mix(min(v_color.a * (1.0 + G_TINT_BIG * big), G_TINT_CAP), G_BIG_TINT, max(bigx, G_LIGHT_TINT_SHARE * fx)) * (1.0 - G_TINT_RIM * bend);
         if (mark) {
             // A tab mark is its resting capsule (the page under it, tinted by the capsule's own
             // colour at its own strength) where it is not a lens, and the lens as it becomes one:
@@ -295,7 +314,7 @@ void main() {
         return;
     }
     if (kind > 1.5) {                                   // glyph
-        o = v_color * texture(u_glyphs, v_uv).r;
+        o = v_color * texture(u_glyphs, v_uv / vec2(textureSize(u_glyphs, 0))).r;
         return;
     }
     if (kind > 0.5) {                                   // image

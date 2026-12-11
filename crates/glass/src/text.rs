@@ -29,6 +29,13 @@ pub fn draw_section_label(gl: &Gl, r: &mut Renderer, batch: &mut Batch, pal: &Pa
     r.text_spaced(gl, batch, &up, x, baseline, em, 0.7 * d, max_w, Rgba::hex(pal.sub), pal.weight(Role::SectionLabel));
 }
 
+/// A section label placed inside the shared 18 dp label box at `left + LABEL_X_DP`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_section_label_box(gl: &Gl, r: &mut Renderer, batch: &mut Batch, pal: &Palette, d: f32, left: f32, box_top: f32, max_w: f32, text: &str) {
+    let em = pal.px(Role::SectionLabel, d);
+    draw_section_label(gl, r, batch, pal, d, text, left + gp::LABEL_X_DP * d, label_baseline(box_top, gp::LABEL_H_DP * d, em), max_w);
+}
+
 /// Sets `text` on at most two lines in `w_px` with the real font: `(lines, byte offset of
 /// the second line)`. Slices only, nothing is allocated.
 pub fn wrap_two(r: &mut Renderer, text: &str, em_px: f32, w_px: f32, weight: holo_glass_platform::fonts::Weight) -> (usize, usize) {
@@ -88,7 +95,6 @@ pub fn wrap_note(r: &mut Renderer, text: &str, em_px: f32, w_px: f32, weight: ho
 }
 
 /// True when the last line of a wrapped note is still wider than its room (it will be cut).
-#[cfg(test)]
 pub fn note_is_cut(r: &mut Renderer, text: &str, lines: &[(usize, usize)], em_px: f32, w_px: f32, weight: holo_glass_platform::fonts::Weight) -> bool {
     lines.last().is_some_and(|&(a, b)| r.measure(text[a..b].trim_end(), em_px, f32::MAX, weight) > w_px)
 }
@@ -103,8 +109,10 @@ pub fn draw_row_text(gl: &Gl, r: &mut Renderer, batch: &mut Batch, pal: &Palette
     let (title_base, desc_base, line_h) = if pal.round {
         // A row with no grey line (52 high) centres its name alone.
         let n = if desc.is_empty() { 0 } else { lines.max(1) };
-        let (t, ds) = gp::row_baselines_dp(gp::row_min_dp(n), n);
+        let (t, ds) = gp::row_baselines_for_em_dp(gp::row_min_dp(n), n, te / d, de / d);
         (top + t * d, top + ds * d, gp::ROW_DESC_LINE_DP * d)
+    } else if desc.is_empty() {
+        (top + 34.0 * d, top + 44.0 * d, de * 1.3)
     } else {
         (top + 25.0 * d, top + 44.0 * d, de * 1.3)
     };

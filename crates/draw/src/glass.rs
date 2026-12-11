@@ -62,6 +62,10 @@ pub const TABLE: &[(&str, f32)] = &[
     // Large glass also frosts much harder: the blurred page is averaged again over a disc
     // this many dp across its radius, so text under a panel melts instead of being painted over.
     ("G_BIG_FROST", 26.0),
+    // The light theme's bars (the tab bar, over the page's covers) take that wide frost too (see `Batch::glass_frosted`), and
+    // their tint comes this share of the way toward the large glass's: the pale gaps between covers would otherwise show as
+    // bright bands through a narrow blur.
+    ("G_LIGHT_TINT_SHARE", 0.55),
     // The fade under a scrolled header (the mockup's `edge`): full to FADE_START_DP from the top
     // of the screen, easing to nothing at FADE_END_DP; at full it is this share of the page
     // mixed this far toward the page colour from the blurred page.
@@ -69,10 +73,32 @@ pub const TABLE: &[(&str, f32)] = &[
     ("G_FADE_PAGE_MIX", FADE_PAGE_MIX),
 ];
 
+/// How much of the wide frost a light bar takes (0..1).
+pub const LIGHT_BAR_FROST: f32 = 1.0;
+
 pub const FADE_START_DP: f32 = 40.0;
 pub const FADE_END_DP: f32 = 118.0;
 pub const FADE_STRENGTH: f32 = 0.85;
 pub const FADE_PAGE_MIX: f32 = 0.55;
+/// The bar row under the status area and a small gap under it, in dp: the fade is at full strength over it.
+pub const FADE_BAR_ROW_DP: f32 = 66.0;
+
+/// The fade for a status area `top_ins_dp` tall: `(height, solid)` in dp, the fade being full to
+/// `solid` and easing to nothing at `height`. With a status area the full part covers it and the
+/// bar's row under it; a computer (none) keeps the design's numbers.
+pub fn fade_extent(top_ins_dp: f32) -> (f32, f32) {
+    if top_ins_dp <= 0.0 {
+        return (FADE_END_DP, FADE_START_DP);
+    }
+    let solid = top_ins_dp + FADE_BAR_ROW_DP;
+    (solid + (FADE_END_DP - FADE_START_DP), solid)
+}
+
+/// How much of the page the fade replaces at `y_dp` from the top, for that status area.
+pub fn fade_at_in(y_dp: f32, top_ins_dp: f32) -> f32 {
+    let (end, start) = fade_extent(top_ins_dp);
+    (1.0 - smoothstep(start, end, y_dp)) * FADE_STRENGTH
+}
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -102,6 +128,21 @@ mod fade_tests {
         assert_eq!(fade_at(0.0), 0.85);
         assert_eq!(fade_at(140.0), 0.0);
         assert!(fade_at(60.0) > 0.6 && fade_at(100.0) < 0.15);
+    }
+
+    /// The status area and the bar's row under it are never left with the page readable: the
+    /// fade is at full strength over all of it, whatever the phone's status area height.
+    #[test]
+    fn the_fade_covers_the_status_area_and_the_bar_row_whatever_its_height() {
+        for top in [24.0, 32.0, 40.0, 47.0, 54.0, 62.0, 70.0, 80.0] {
+            let mut y = 0.0;
+            while y < top + FADE_BAR_ROW_DP {
+                assert!(fade_at_in(y, top) >= FADE_STRENGTH - 0.001, "status area {top} dp: weak fade at {y} dp");
+                y += 1.0;
+            }
+            assert!(fade_at_in(top + FADE_BAR_ROW_DP + 80.0, top) < 0.01, "and it is gone further down");
+        }
+        assert_eq!(fade_extent(0.0), (FADE_END_DP, FADE_START_DP), "a computer is unchanged");
     }
 
     #[test]

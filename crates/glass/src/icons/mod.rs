@@ -8,6 +8,8 @@ mod filled_icon_tests;
 #[cfg(test)]
 mod icon_style_tests;
 
+pub use line::{draw_dots, draw_line_icon, draw_tab_icon};
+
 use holo_glass_draw::batch::Batch;
 use holo_glass_draw::Rgba;
 
@@ -114,3 +116,92 @@ pub fn draw_icon(batch: &mut Batch, icon: Icon, cx: f32, cy: f32, size: f32, col
 
 /// How wide the phone's bottom bar draws its filled icons.
 pub const BAR_ICON_FILLED_DP: f32 = 26.0;
+
+/// A tab's icon as the glass tab bars draw it: a filled shape in Modern, or its 22 dp outline
+/// in Classic, `size_dp` across, centred on (`cx`, `cy`).
+pub fn draw_tab_icon_filled(batch: &mut Batch, t: TabShape, cx: f32, cy: f32, d: f32, size_dp: f32, col: Rgba, round: bool) {
+    if !round {
+        let dd = d * size_dp / BAR_ICON_FILLED_DP;
+        draw_tab_icon(batch, t, cx, cy - 8.0 * dd, dd, col, false);
+        return;
+    }
+    filled::draw(batch, t, cx, cy, size_dp * d, col);
+}
+
+/// The puzzle piece's outline on the 24 grid: one clean shape for both looks.
+pub fn puzzle_points() -> Vec<(f32, f32)> {
+    use crate::glass::arc_pts;
+    use std::f32::consts::PI;
+    let (x0, x1, y0, y1, r) = (4.0_f32, 18.0, 7.0, 21.0, 2.5);
+    let mut p = vec![(x0, y0), (10.0 - r + 1.0, y0)];
+    p.extend(arc_pts(11.0, y0, r, PI, 2.0 * PI, 12));
+    p.extend([(x1, y0), (x1, 14.0 - r)]);
+    p.extend(arc_pts(x1, 14.0, r, -PI / 2.0, PI / 2.0, 12));
+    p.extend([(x1, y1), (11.0 + r, y1)]);
+    p.extend(arc_pts(11.0, y1, r, 0.0, -PI, 12));
+    p.extend([(x0, y1), (x0, 14.0 + r)]);
+    p.extend(arc_pts(x0, 14.0, r, PI / 2.0, -PI / 2.0, 12));
+    p.extend([(x0, y0)]);
+    p
+}
+
+fn ink_span(batch: &Batch, from: usize) -> Option<(f32, f32)> {
+    let mut span: Option<(f32, f32)> = None;
+    for i in &batch.instances()[from.min(batch.len())..] {
+        let (l, r) = (i.rect[0], i.rect[0] + i.rect[2]);
+        span = Some(span.map_or((l, r), |(a, b)| (a.min(l), b.max(r))));
+    }
+    span
+}
+
+/// Moves what was drawn since `from` so its ink starts at `x`.
+pub fn snap_ink_left(batch: &mut Batch, from: usize, x: f32) {
+    if let Some((l, _)) = ink_span(batch, from) {
+        batch.shift_x(from, x - l);
+    }
+}
+
+/// Moves what was drawn since `from` up or down so the middle of its ink is at `y`.
+pub fn snap_ink_centre_y(batch: &mut Batch, from: usize, y: f32) {
+    if let Some((t, b)) = ink_rows(batch, from) {
+        batch.shift_y(from, y - (t + b) * 0.5);
+    }
+}
+
+/// Moves what was drawn since `from` so its ink ends at `x`.
+pub fn snap_ink_right(batch: &mut Batch, from: usize, x: f32) {
+    if let Some((_, r)) = ink_span(batch, from) {
+        batch.shift_x(from, x - r);
+    }
+}
+
+fn ink_rows(batch: &Batch, from: usize) -> Option<(f32, f32)> {
+    let mut span: Option<(f32, f32)> = None;
+    for i in &batch.instances()[from.min(batch.len())..] {
+        let (t, b) = (i.rect[1], i.rect[1] + i.rect[3]);
+        span = Some(span.map_or((t, b), |(a, c)| (a.min(t), c.max(b))));
+    }
+    span
+}
+
+const LEAD_INK_H_DP: f32 = 18.0;
+const LEAD_ICON_PX_DP: f32 = 22.0;
+
+/// A row's lead icon: its ink starts at `left` and sits centred on `cy`, scaled to 18 dp tall.
+pub fn draw_lead_icon(batch: &mut Batch, icon: LineIcon, left: f32, cy: f32, size: f32, col: Rgba, round: bool) {
+    let from = batch.len();
+    draw_line_icon(batch, icon, left + size * 0.5, cy, size, col, round);
+    if let Some((t, b)) = ink_rows(batch, from) {
+        let k = (LEAD_INK_H_DP * size / LEAD_ICON_PX_DP / (b - t)).clamp(0.8, 1.25);
+        batch.scale_about(from, left, (t + b) * 0.5, k);
+    }
+    snap_ink_left(batch, from, left);
+    snap_ink_centre_y(batch, from, cy);
+}
+
+/// A row's end icon: its ink ends at `right`.
+pub fn draw_end_icon(batch: &mut Batch, icon: LineIcon, right: f32, cy: f32, size: f32, col: Rgba, round: bool) {
+    let from = batch.len();
+    draw_line_icon(batch, icon, right - size * 0.5, cy, size, col, round);
+    snap_ink_right(batch, from, right);
+}

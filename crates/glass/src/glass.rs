@@ -4,10 +4,14 @@
 //! under), tinted (the glass colour over the page, for controls that sit on plain page), and
 //! solid (the glass colour alone, when glass is off).
 
-use crate::palette::Palette;
+use crate::glass_parts as gp;
+use crate::palette::{Palette, Role};
 use crate::theme::Fill;
+use crate::ui_parts::label_baseline;
 use holo_glass_draw::batch::Batch;
 use holo_glass_draw::{Rect, Rgba};
+use holo_glass_platform::render::Renderer;
+use holo_glass_platform::Gl;
 
 
 /// The glass colour at its strength.
@@ -116,9 +120,7 @@ pub fn glass_surface_live(batch: &mut Batch, pal: &Palette, d: f32, rect: Rect, 
     if !pal.round || pal.square {
         // Classic (on a phone and in a computer's window): square and flat, as it always was.
         match fill {
-            // (Classic in a computer's window has no glass to see through: plain colour.)
-            Fill::Frost if pal.square => batch.rect(rect, Rgba::hex(pal.glass), radius),
-            Fill::Frost => batch.frost(rect, radius, glass_rgba(pal)),
+            Fill::Frost => batch.rect(rect, Rgba::hex(pal.glass), radius),
             Fill::Tint => {
                 batch.rect(rect, Rgba::hex(under), radius);
                 batch.rect(rect, glass_rgba(pal), radius);
@@ -133,7 +135,8 @@ pub fn glass_surface_live(batch: &mut Batch, pal: &Palette, d: f32, rect: Rect, 
     match fill {
         Fill::Frost => {
             let t = holo_glass_draw::glass::tint(dark);
-            batch.glass(rect, radius, t, dark, d, live);
+            // A big piece in the light theme (the tab bar) frosts wide, so pale gaps between covers do not show as bands.
+            batch.glass_frosted(rect, radius, t, dark, d, live, if big && !dark { holo_glass_draw::glass::LIGHT_BAR_FROST } else { 0.0 });
         }
         Fill::Tint => {
             batch.rect(rect, Rgba::hex(under), radius);
@@ -250,7 +253,7 @@ pub fn lens_body_on_glass(pal: &Palette) -> Rgba {
 /// (the kit's `#38383A`), a shade off the white bar in light. Never tinted with the accent: the
 /// icon and word carry the accent, the capsule only lifts them.
 pub fn chosen_capsule(pal: &Palette) -> Rgba {
-    Rgba::hex(if is_dark(pal) { 0x38383A } else { 0xE9E9EE })
+    Rgba::hex(if pal.square { 0x282828 } else if is_dark(pal) { 0x38383A } else { 0xE9E9EE })
 }
 
 /// The tab bar's chosen mark. Modern with Frosted glass on: the same small lens as the
@@ -348,14 +351,18 @@ pub fn draw_check(batch: &mut Batch, cx: f32, cy: f32, size: f32, width: f32, co
 }
 
 /// The glass of a bottom sheet with its grab handle. Words inside it are the ink colour.
-pub fn draw_sheet_frame(batch: &mut Batch, pal: &Palette, d: f32, sheet: Rect, fill: Fill, under: u32) {
-    glass_surface(batch, pal, d, sheet, crate::glass_parts::SHEET_R_DP * d, fill, under, true);
-    batch.rect(crate::glass_parts::sheet_grab(sheet, d), Rgba::hex(pal.off).with_alpha(pal.off_alpha), 2.5 * d);
+pub fn draw_sheet_frame(batch: &mut Batch, pal: &Palette, d: f32, sheet: Rect, _fill: Fill, under: u32) {
+    // Like the question box, a sheet reads as solid: the blurred covers behind it never show through its rows, whatever
+    // Frosted glass says (the light rim stays).
+    glass_surface(batch, pal, d, sheet, gp::SHEET_R_DP * d, Fill::Solid, under, true);
+    batch.rect(gp::sheet_grab(sheet, d), Rgba::hex(pal.off).with_alpha(pal.off_alpha), 2.5 * d);
 }
 
 /// The glass of a confirmation box.
-pub fn draw_dialog_frame(batch: &mut Batch, pal: &Palette, d: f32, b: Rect, fill: Fill, under: u32) {
-    glass_surface(batch, pal, d, b, crate::glass_parts::DIALOG_R_DP * d, fill, under, true);
+pub fn draw_dialog_frame(batch: &mut Batch, pal: &Palette, d: f32, b: Rect, _fill: Fill, under: u32) {
+    // The kit's alert reads as solid: the page behind never shows through it, whatever Frosted glass says
+    // (the light rim stays).
+    glass_surface(batch, pal, d, b, gp::DIALOG_R_DP * d, Fill::Solid, under, true);
 }
 
 /// The glass of a menu while it grows out of (or shrinks back into) its button: `m` is the shape
@@ -365,22 +372,40 @@ pub fn draw_menu_frame_live(batch: &mut Batch, pal: &Palette, d: f32, m: Rect, r
     glass_surface_live(batch, pal, d, m, radius, fill, under, true, live);
 }
 
-/// A rule between groups of a menu.
+/// A rule between groups of a menu, inset from the menu edges so it stays clear of the rounded rim.
 pub fn draw_menu_rule(batch: &mut Batch, pal: &Palette, d: f32, menu: Rect, y: f32, alpha: f32) {
-    batch.rect(Rect::new(menu.x, y + 4.0 * d, menu.w, d), Rgba::hex(pal.text).with_alpha(0.08 * alpha), 0.0);
+    let inset = gp::ROW_PAD_X_DP * d;
+    let w = (menu.w - 2.0 * inset).max(0.0);
+    if w > 0.0 {
+        batch.rect(Rect::new(menu.x + inset, y + 4.0 * d, w, d), Rgba::hex(pal.text).with_alpha(0.08 * alpha), 0.0);
+    }
 }
 
 /// The kit's search field: a plain capsule in the neutral field grey (no glass, no rim, no
 /// shadow), `strength` 0..1 while it grows out of its button. Its words and magnifier are laid
 /// over it by the caller.
-pub fn draw_search_field(batch: &mut Batch, pal: &Palette, _d: f32, rect: Rect, radius: f32, strength: f32) {
+pub fn draw_search_field(batch: &mut Batch, pal: &Palette, d: f32, rect: Rect, radius: f32, strength: f32) {
     batch.rect(rect, Rgba::hex(pal.raised).with_alpha(strength), radius);
+    if !pal.round || pal.square {
+        batch.outline(rect, Rgba::hex(pal.row_div).with_alpha(strength), 0.0, d);
+    }
+}
+
+/// One shared text-field shell: Modern's neutral capsule (or `radius`), Classic's flat well with its
+/// accent underline.
+pub fn draw_text_field(batch: &mut Batch, pal: &Palette, d: f32, rect: Rect, radius: f32, strength: f32) {
+    if !pal.square {
+        draw_search_field(batch, pal, d, rect, radius, strength);
+    } else {
+        batch.rect(rect, Rgba::hex(pal.bg).with_alpha(strength), 0.0);
+        batch.rect(Rect::new(rect.x, rect.y + rect.h - 2.0 * d, rect.w, 2.0 * d), Rgba::hex(pal.accent).with_alpha(strength), 0.0);
+    }
 }
 
 /// The kit's clear mark: a round grey disc (18 dp) with a small cross cut out of it in the field's
 /// own grey, centred at (`cx`, `cy`).
 pub fn draw_clear_disc(batch: &mut Batch, pal: &Palette, d: f32, cx: f32, cy: f32) {
-    if pal.square {
+    if !pal.round || pal.square {
         batch.rect(Rect::new(cx - 9.0 * d, cy - 9.0 * d, 18.0 * d, 18.0 * d), Rgba::hex(pal.sub), 0.0);
     } else {
         batch.circle(cx, cy, 9.0 * d, Rgba::hex(pal.sub));
@@ -410,6 +435,11 @@ pub fn draw_search_icon(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) 
 
 /// The bar itself: glass, the big shadow.
 pub fn draw_bar(batch: &mut Batch, pal: &Palette, d: f32, bar: Rect, fill: Fill, under: u32) {
+    if (pal.square || !pal.round) && bar.x.abs() < 1.0 {
+        batch.rect(Rect::new(bar.x, bar.y, bar.w, bar.h + 400.0 * d), Rgba::hex(pal.glass), 0.0);
+        batch.rect(Rect::new(bar.x, bar.y, bar.w, d), Rgba::hex(pal.glass_edge).with_alpha(pal.glass_edge_alpha.max(0.6)), 0.0);
+        return;
+    }
     glass_surface(batch, pal, d, bar, bar.h * 0.5, fill, under, true);
 }
 
@@ -419,7 +449,7 @@ pub fn draw_bar(batch: &mut Batch, pal: &Palette, d: f32, bar: Rect, fill: Fill,
 /// and words are laid over it afterwards, crisp.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tab_mark(batch: &mut Batch, motion: &mut crate::motion::Motion, pal: &Palette, d: f32, mark: Rect, zone: Rect, fade: f32, moving: bool) {
-    if pal.round && motion.lens_on() {
+    if pal.round && !pal.square && motion.lens_on() {
         if fade <= 0.002 {
             return;
         }
@@ -459,6 +489,285 @@ pub fn glass_over(pal: &Palette, under: u32) -> u32 {
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
+/// The words of a chip at rest: the soft grey, but on the light page a step darker, so they pass
+/// 4.5 to 1 on the chip's own grey (the soft grey is 2.7 there).
+pub fn chip_rest_ink(pal: &Palette) -> u32 {
+    if is_dark(pal) || !pal.round { pal.sub } else { 0x636366 }
+}
+
+/// Hint / placeholder words inside filled neutral fields (paste, search, setup, sidebar footer):
+/// `0x636366` on the light page (4.79:1 on `raised`, 4.52:1 on `side_tone`), `pal.sub` in dark and Classic.
+pub fn field_hint_ink(pal: &Palette) -> u32 {
+    if !is_dark(pal) { 0x636366 } else { pal.sub }
+}
+
+/// The fill of a button that sits inside a row or a card (Modern): the kit's quiet neutral
+/// "filled" capsule, a little darker than the card in light and a little lighter in dark.
+pub fn nested_fill(pal: &Palette) -> u32 {
+    pal.raised
+}
+
+/// The body of a button inside a list row or a card: flat.
+pub fn draw_nested_body(batch: &mut Batch, pal: &Palette, d: f32, rect: Rect, fill: Option<u32>) {
+    if !pal.round || pal.square {
+        if let Some(fill) = fill {
+            batch.rect(rect, Rgba::hex(fill), 0.0);
+        } else {
+            batch.rect(rect, Rgba::hex(0x242424), 0.0);
+            batch.outline(rect, Rgba::hex(pal.row_div), 0.0, d);
+        }
+        return;
+    }
+    batch.rect(rect, Rgba::hex(fill.unwrap_or_else(|| nested_fill(pal))), rect.h * 0.5);
+}
+
+/// Centres a button label in `rect` at `role`'s size and ink, clipped to its inner width.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_button_label(gl: &Gl, r: &mut Renderer, batch: &mut Batch, pal: &Palette, d: f32, rect: Rect, label: &str, role: Role, col: Rgba) {
+    let em = pal.px(role, d);
+    let room = (rect.w - 8.0 * d).max(8.0);
+    let w = r.measure(label, em, room, pal.weight(role));
+    r.text(gl, batch, label, rect.x + (rect.w - w) * 0.5, label_baseline(rect.y, rect.h, em), em, room, col, pal.weight(role));
+}
+
+/// Classic's flat square switch in `sw`, at `on_t` between off (0) and on (1).
+pub fn draw_square_switch(batch: &mut Batch, pal: &Palette, d: f32, sw: Rect, on_t: f32) {
+    let mixc = |a: u32, b: u32| {
+        let (a, b) = (Rgba::hex(a), Rgba::hex(b));
+        Rgba([a.0[0] + (b.0[0] - a.0[0]) * on_t, a.0[1] + (b.0[1] - a.0[1]) * on_t, a.0[2] + (b.0[2] - a.0[2]) * on_t, 1.0])
+    };
+    batch.rect(sw, mixc(pal.placeholder, pal.accent), 0.0);
+    batch.outline(sw, Rgba::hex(pal.sub), 0.0, 1.5 * d);
+    let pad = 3.0 * d;
+    let kw = sw.h - 2.0 * pad;
+    let kx = sw.x + pad + (sw.w - kw - 2.0 * pad) * on_t;
+    batch.rect(Rect::new(kx, sw.y + pad, kw, kw), mixc(pal.sub, pal.text), 0.0);
+}
+
+/// A padlock (a body and a shackle), `M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3`, 20 dp.
+pub fn draw_lock(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
+    let k = 20.0 * d / 24.0;
+    let w = 1.9 * k;
+    batch.outline_raw(Rect::new(cx - 6.0 * k, cy - 1.0 * k, 12.0 * k, 9.0 * k), col, 1.5 * k, w);
+    batch.rect(Rect::new(cx - 3.5 * k - w * 0.5, cy - 4.0 * k, w, 3.2 * k), col, w * 0.5);
+    batch.rect(Rect::new(cx + 3.5 * k - w * 0.5, cy - 4.0 * k, w, 3.2 * k), col, w * 0.5);
+    batch.outline_raw(Rect::new(cx - 3.5 * k, cy - 7.5 * k, 7.0 * k, 7.0 * k), col, 3.5 * k, w);
+}
+
+/// What a scrolled header does to the page under it: the page behind it blurred and washed with its own colour.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_header_edge(batch: &mut Batch, _pal: &Palette, rect: Rect, solid: f32, row_bottom: f32, ease: f32, status: f32, frosted: bool, page: u32, amount: f32) {
+    if frosted {
+        batch.frost_fade(rect, Rgba::hex(page).with_alpha(amount.clamp(0.02, 1.0)), solid);
+        if row_bottom > status && status > 0.0 {
+            let a = amount.clamp(0.02, 1.0);
+            batch.rect(Rect::new(rect.x, rect.y, rect.w, row_bottom), Rgba::hex(page).with_alpha(a), 0.0);
+            draw_edge_fade_at(batch, rect.x, rect.w, rect.y + row_bottom, rect.y + row_bottom + ease, page, a);
+        }
+    } else {
+        batch.rect(Rect::new(rect.x, rect.y, rect.w, row_bottom), Rgba::hex(page), 0.0);
+    }
+}
+
+/// The title row of a scrolled header on a phone with no tall status area.
+pub fn draw_header_row_solid(batch: &mut Batch, rect: Rect, row_bottom: f32, ease: f32, page: u32, amount: f32) {
+    let a = amount.clamp(0.02, 1.0);
+    batch.rect(Rect::new(rect.x, rect.y, rect.w, row_bottom), Rgba::hex(page).with_alpha(a), 0.0);
+    draw_edge_fade_at(batch, rect.x, rect.w, rect.y + row_bottom, rect.y + row_bottom + ease, page, a);
+}
+
+/// How far content fades out before a header's lower edge and before the tab bar (dp), on every page.
+pub const EDGE_FADE_DP: f32 = 24.0;
+
+/// A soft edge for content passing under a bar.
+pub fn draw_edge_fade(batch: &mut Batch, width: f32, from: f32, to: f32, page: u32) {
+    draw_edge_fade_at(batch, 0.0, width, from, to, page, 1.0);
+}
+
+/// `draw_edge_fade` over the width `w` from `x`, at `strength` (0..1).
+pub fn draw_edge_fade_at(batch: &mut Batch, x: f32, w: f32, from: f32, to: f32, page: u32, strength: f32) {
+    let len = (to - from).abs();
+    if len < 1.0 {
+        return;
+    }
+    let steps = (len.round() as usize).clamp(4, 120);
+    let dir = if to > from { 1.0 } else { -1.0 };
+    let mut at = from.round();
+    for i in 0..steps {
+        let next = (from + dir * len * (i + 1) as f32 / steps as f32).round();
+        let u = (i as f32 + 0.5) / steps as f32;
+        let a = (1.0 - u * u * (3.0 - 2.0 * u)) * strength;
+        let (y0, y1) = if dir > 0.0 { (at, next) } else { (next, at) };
+        if y1 - y0 >= 0.5 {
+            batch.rect(Rect::new(x, y0, w, y1 - y0), Rgba::hex(page).with_alpha(a), 0.0);
+        }
+        at = next;
+    }
+}
+
+/// A grouped card / container (`pal.r_card` in Modern, flat square in Classic).
+pub fn draw_card(batch: &mut Batch, pal: &Palette, d: f32, rect: Rect) {
+    batch.rect(rect, Rgba::hex(pal.card), pal.r_card * d);
+}
+
+/// A 1 dp hairline divider from `x0` to `x1` at `y`.
+pub fn draw_divider(batch: &mut Batch, pal: &Palette, d: f32, x0: f32, x1: f32, y: f32) {
+    if x1 > x0 {
+        batch.rect(Rect::new(x0, y, x1 - x0, d), Rgba::hex(pal.row_div), 0.0);
+    }
+}
+
+/// A divider inside `card` starting at `from_x` and stopping `ROW_PAD_X_DP` short of `card`'s right edge.
+pub fn draw_card_divider_from(batch: &mut Batch, pal: &Palette, d: f32, card: Rect, y: f32, from_x: f32) {
+    let right = card.x + card.w - gp::ROW_PAD_X_DP * d;
+    draw_divider(batch, pal, d, from_x, right, y);
+}
+
+/// A divider inside `card` inset `ROW_PAD_X_DP` from both left and right edges.
+pub fn draw_card_divider(batch: &mut Batch, pal: &Palette, d: f32, card: Rect, y: f32) {
+    draw_card_divider_from(batch, pal, d, card, y, card.x + gp::ROW_PAD_X_DP * d);
+}
+
+/// Selected/chosen row highlight (`radius_dp` in Modern, flat square in Classic), optionally clipped to `(top, foot)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_row_highlight(batch: &mut Batch, pal: &Palette, d: f32, rect: Rect, fill: Rgba, radius_dp: f32, clip_y: Option<(f32, f32)>) {
+    let (y0, y1) = match clip_y {
+        Some((top, foot)) => (rect.y.max(top), (rect.y + rect.h).min(foot)),
+        None => (rect.y, rect.y + rect.h),
+    };
+    if y1 <= y0 {
+        return;
+    }
+    let round = if pal.round { radius_dp * d } else { 0.0 };
+    let (rt, rb) = match clip_y {
+        Some((top, foot)) => (if rect.y < top { 0.0 } else { round }, if rect.y + rect.h > foot { 0.0 } else { round }),
+        None => (round, round),
+    };
+    batch.rect_tb(Rect::new(rect.x, y0, rect.w, y1 - y0), fill, rt, rb);
+}
+
+/// Grey of trailing row marks (`>` and up/down pick arrows).
+pub fn row_mark_colour(pal: &Palette) -> Rgba {
+    if pal.round && !pal.square {
+        Rgba::hex(if is_dark(pal) { 0x5A5A5E } else { 0xC4C4C6 })
+    } else {
+        Rgba::hex(pal.sub)
+    }
+}
+
+/// Thin `>` chevron 6.5 wide x 11.5 tall whose tip is at `tip_x`.
+pub fn draw_chevron_tip(batch: &mut Batch, tip_x: f32, cy: f32, d: f32, col: Rgba) {
+    batch.stroke(tip_x - 6.5 * d + 0.9 * d, cy - 5.75 * d + 0.9 * d, tip_x - 0.9 * d, cy, 1.8 * d, col);
+    batch.stroke(tip_x - 0.9 * d, cy, tip_x - 6.5 * d + 0.9 * d, cy + 5.75 * d - 0.9 * d, 1.8 * d, col);
+}
+
+/// Chevron centred on `(cx, cy)` for rows without a row grid.
+pub fn draw_chevron_right(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
+    draw_chevron_tip(batch, cx + 3.25 * d, cy, d, col);
+}
+
+/// Trailing row chevron in `row_mark_colour(pal)` inside `end`.
+pub fn draw_row_chevron(batch: &mut Batch, pal: &Palette, d: f32, end: Rect) {
+    draw_row_chevron_in(batch, d, end, row_mark_colour(pal));
+}
+
+/// Trailing row chevron in an explicit colour inside `end`.
+pub fn draw_row_chevron_in(batch: &mut Batch, d: f32, end: Rect, col: Rgba) {
+    draw_chevron_tip(batch, end.x + end.w - 12.0 * d, end.y + end.h * 0.5, d, col);
+}
+
+/// A 21 dp circular check badge with a subtle tinted fill and outline around `(cx, cy)`.
+pub fn draw_check_circle(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
+    batch.rect(Rect::new(cx - 10.5 * d, cy - 10.5 * d, 21.0 * d, 21.0 * d), col.with_alpha(0.18), 10.5 * d);
+    batch.outline(Rect::new(cx - 10.5 * d, cy - 10.5 * d, 21.0 * d, 21.0 * d), col, 10.5 * d, 1.6 * d);
+    draw_check(batch, cx, cy, 12.0 * d, 1.8 * d, col);
+}
+
+/// A rectangular checkbox (rounded by `round_dp` in Modern, square in Classic).
+pub fn draw_checkbox(batch: &mut Batch, pal: &Palette, d: f32, rect: Rect, checked: bool, round_dp: f32) {
+    let rad = if pal.round { round_dp * d } else { 0.0 };
+    if checked {
+        batch.rect(rect, Rgba::hex(pal.accent), rad);
+        draw_check(batch, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, rect.h * 0.82, 2.2 * d, Rgba::hex(pal.on_accent));
+    } else {
+        batch.outline(rect, Rgba::hex(pal.sub), rad, 1.8 * d);
+    }
+}
+
+/// A tri-state or filter tick box at left edge `x` centred vertically on `cy`: empty (`0`), ticked (`1`),
+/// or excluded red cross (`2`).
+pub fn draw_tri_tick(batch: &mut Batch, pal: &Palette, x: f32, cy: f32, d: f32, state: i32) {
+    let b = Rect::new(x, cy - 9.0 * d, 18.0 * d, 18.0 * d);
+    let rad = if pal.round { 9.0 * d } else { 0.0 };
+    match state {
+        1 => {
+            batch.rect(b, Rgba::hex(pal.accent), rad);
+            draw_check(batch, x + 9.0 * d, cy, 13.0 * d, 2.2 * d, Rgba::hex(pal.on_main));
+        }
+        2 => {
+            batch.rect(b, Rgba::hex(pal.error_text), rad);
+            batch.stroke(x + 5.0 * d, cy - 4.0 * d, x + 13.0 * d, cy + 4.0 * d, 2.2 * d, Rgba::hex(pal.on_main));
+            batch.stroke(x + 13.0 * d, cy - 4.0 * d, x + 5.0 * d, cy + 4.0 * d, 2.2 * d, Rgba::hex(pal.on_main));
+        }
+        _ => batch.outline(b, Rgba::hex(pal.sub), rad, 1.8 * d),
+    }
+}
+
+/// The mark on an empty cover or thumbnail: a small closed book.
+pub fn draw_book_mark(batch: &mut Batch, pal: &Palette, rect: Rect) {
+    let s = (rect.w.min(rect.h) * 0.34).clamp(6.0, 44.0);
+    let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    let col = Rgba::hex(pal.sub).with_alpha(0.35);
+    let (bw, bh) = (s * 0.74, s);
+    let (x, y) = (cx - bw * 0.5, cy - bh * 0.5);
+    let stroke = (s * 0.09).max(1.0);
+    batch.outline(Rect::new(x, y, bw, bh), col, if pal.round { s * 0.12 } else { 0.0 }, stroke);
+    batch.rect(Rect::new(x + bw * 0.24, y + bh * 0.26, bw * 0.52, stroke), col, 0.0);
+}
+
+/// Draws a cover or thumbnail: placeholder, book mark when the art is not in the atlas yet,
+/// and the image itself at `rad` (square in Classic). Returns `true` if `key` was drawn.
+pub fn draw_cover_thumb(r: &mut Renderer, batch: &mut Batch, pal: &Palette, rect: Rect, rad: f32, key: &str) -> bool {
+    let rad = if pal.square || !pal.round { 0.0 } else { rad };
+    batch.rect(rect, Rgba::hex(pal.placeholder), rad);
+    if let Some(uv) = r.icon_uv(key) {
+        batch.image(rect, uv, rad, 1.0);
+        return true;
+    }
+    draw_book_mark(batch, pal, rect);
+    false
+}
+
+/// The mark of a downloaded row: a grey circle with a tick (a state, not a choice).
+pub fn draw_downloaded_mark(batch: &mut Batch, pal: &Palette, d: f32, cx: f32, cy: f32) {
+    let s = 20.0 * d;
+    let col = Rgba::hex(pal.sub);
+    batch.outline(Rect::new(cx - s * 0.5, cy - s * 0.5, s, s), col, s * 0.5, 1.8 * d);
+    draw_check(batch, cx, cy, 12.0 * d, 1.8 * d, col);
+}
+
+/// Wrapped-line message pill in `pill` with optional `action` pill.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_message_pill_lines<S: AsRef<str>>(gl: &Gl, r: &mut Renderer, batch: &mut Batch, pal: &Palette, d: f32, pill: Rect, action: Option<Rect>, lines: &[S], action_label: &str, lead: f32, round: bool, fill: Fill, under: u32) {
+    let radius = if round { (pill.h * 0.5).min(24.0 * d) } else { 0.0 };
+    glass_surface(batch, pal, d, pill, radius, fill, under, true);
+    let em = pal.px(Role::Chip, d);
+    let room = (pill.w - 32.0 * d - lead).max(8.0);
+    let ink = glass_ink(pal, false);
+    let lh = 18.0 * d;
+    let first = pill.y + (pill.h - lines.len().max(1) as f32 * lh) * 0.5;
+    for (i, line) in lines.iter().enumerate() {
+        r.text(gl, batch, line.as_ref(), pill.x + 16.0 * d + lead, label_baseline(first + i as f32 * lh, lh, em), em, room, ink, pal.weight(Role::Chip));
+    }
+    if let Some(a) = action {
+        if pal.round && !pal.square && !is_dark(pal) {
+            batch.rect(a, chosen_capsule(pal), a.h * 0.5);
+        }
+        let w = r.measure(action_label, em, a.w, pal.weight(Role::Chip));
+        r.text(gl, batch, action_label, a.x + (a.w - w) * 0.5, label_baseline(a.y, a.h, em), em, a.w, Rgba::hex(pal.accent), pal.weight(Role::Button));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +791,62 @@ mod tests {
     fn a_glass_switch_knobs_shadow_is_fainter_on_the_light_page() {
         assert_eq!(knob_shadow(&MODERN_DARK), 0.25, "the dark page keeps its shadow");
         assert!((0.10..=0.16).contains(&knob_shadow(&MODERN_LIGHT)), "light: {}", knob_shadow(&MODERN_LIGHT));
+    }
+}
+
+#[cfg(test)]
+mod fade_step_tests {
+    use super::*;
+
+    #[test]
+    fn neighbouring_strips_of_an_edge_fade_differ_by_a_small_step() {
+        for (len, strength) in [(24.0_f32 * 3.0, 1.0_f32), (24.0, 0.85), (72.0, 0.5)] {
+            let mut b = Batch::new();
+            draw_edge_fade_at(&mut b, 0.0, 100.0, 100.0, 100.0 + len, 0x000000, strength);
+            let alphas: Vec<f32> = b.instances().iter().map(|i| i.color[3]).collect();
+            assert!(alphas.len() as f32 >= len.min(120.0) * 0.5, "{len}: strips of a pixel or two, got {}", alphas.len());
+            for w in alphas.windows(2) {
+                assert!((w[0] - w[1]).abs() <= 0.06, "{len}: a step of {} between neighbouring strips", (w[0] - w[1]).abs());
+            }
+            let rows: Vec<f32> = b.instances().iter().map(|i| i.rect[3]).collect();
+            assert!(rows.iter().all(|h| *h <= 3.01), "{len}: no strip taller than three pixels");
+        }
+    }
+}
+
+#[cfg(test)]
+mod classic_guard_tests {
+    use super::*;
+    use crate::palette::{CLASSIC, CLASSIC_DESK};
+
+    #[test]
+    fn classic_prominent_buttons_have_no_glass_rim_and_frost_stays_flat() {
+        let mut b = Batch::new();
+        crate::controls::draw_prominent_fill(&mut b, &CLASSIC_DESK, 2.0, Rect::new(0.0, 0.0, 120.0, 44.0), CLASSIC_DESK.main);
+        assert_eq!(b.instances().len(), 1, "only the filled button rect, no white rim outline");
+        assert_eq!(b.instances()[0].params[1], 0.0);
+
+        for (name, pal) in [("classic", &CLASSIC), ("classic-desk", &CLASSIC_DESK)] {
+            let mut b = Batch::new();
+            glass_surface(&mut b, pal, 2.0, Rect::new(0.0, 0.0, 200.0, 60.0), 16.0, Fill::Frost, pal.bg, true);
+            assert!(b.instances().iter().all(|i| i.params[3] == holo_glass_draw::batch::KIND_SHAPE), "{name}: Fill::Frost emits only shapes");
+        }
+    }
+
+    #[test]
+    fn classic_segmented_and_switch_snap_without_motion() {
+        let mut m = crate::motion::Motion::new();
+        m.set_theme(&crate::theme::Theme {
+            look: crate::theme::Look::Classic,
+            mode: crate::theme::ThemeMode::System,
+            system_dark: true,
+            frosted: true,
+            reduce_motion: false,
+        });
+        m.begin_frame(7701, 0.0);
+        let sw = Rect::new(10.0, 80.0, 128.0, 56.0);
+        assert_eq!(m.knob_state(sw.x, sw.y, 0.0), (0.0, false));
+        assert_eq!(m.knob_state(sw.x, sw.y, 1.0), (1.0, false));
+        assert!(!m.moving(), "Classic segmented/switch leaves no moving spring");
     }
 }

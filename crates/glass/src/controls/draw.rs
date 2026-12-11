@@ -44,15 +44,17 @@ pub struct ButtonLook {
 /// Glass: only the one main action of a screen is filled.
 pub fn button_look(pal: &Palette, kind: ButtonKind, danger: bool) -> ButtonLook {
     match kind {
-        ButtonKind::Primary => ButtonLook { fill: Some(if danger { pal.red } else { pal.main }), words: pal.on_main },
+        ButtonKind::Primary => ButtonLook { fill: Some(if danger { pal.red } else { pal.main }), words: if danger { 0xFFFFFF } else { pal.on_main } },
         ButtonKind::Tinted | ButtonKind::Quiet => ButtonLook { fill: None, words: if danger { pal.red } else { pal.text } },
     }
 }
 
 /// Glass Prominent's body: the solid colour with the glass's own light rim kept round it.
-pub fn draw_prominent_fill(batch: &mut Batch, d: f32, rect: Rect, colour: u32) {
+pub fn draw_prominent_fill(batch: &mut Batch, pal: &Palette, d: f32, rect: Rect, colour: u32) {
     batch.rect(rect, Rgba::hex(colour), rect.h * 0.5);
-    batch.outline(rect, Rgba::hex(0xFFFFFF).with_alpha(0.30), rect.h * 0.5, d);
+    if pal.round && !pal.square {
+        batch.outline(rect, Rgba::hex(0xFFFFFF).with_alpha(0.30), rect.h * 0.5, d);
+    }
 }
 
 /// How a button's glass is filled: the real glass over the page when Frosted glass is on, the
@@ -65,10 +67,18 @@ fn button_fill(ui: &Ui) -> Fill {
 /// light rim, filled with `fill` (the accent, or red) when it is the main action.
 pub fn draw_button_body(ui: &mut Ui, rect: Rect, fill: Option<u32>) {
     let (pal, d, f) = (ui.pal(), ui.d(), button_fill(ui));
-    draw_capsule(ui.batch, pal, d, rect, f, pal.bg);
-    if let Some(fill) = fill {
-        draw_prominent_fill(ui.batch, d, rect, fill);
+    if !(fill.is_some() && (!pal.round || pal.square)) {
+        draw_capsule(ui.batch, pal, d, rect, f, pal.bg);
     }
+    if let Some(fill) = fill {
+        draw_prominent_fill(ui.batch, pal, d, rect, fill);
+    }
+}
+
+/// Centres a button label in `rect` at `role`'s size and ink, clipped to its inner width.
+pub fn draw_button_label(ui: &mut Ui, rect: Rect, label: &str, role: Role, col: Rgba) {
+    let (pal, d) = (ui.pal(), ui.d());
+    glass::draw_button_label(ui.gl, ui.r, ui.batch, pal, d, rect, label, role, col);
 }
 
 /// A button: a glass capsule with the light rim; the main action is filled with the accent.
@@ -76,11 +86,26 @@ pub fn draw_button(ui: &mut Ui, b: &Button, rect: Rect) {
     let (pal, d) = (ui.pal(), ui.d());
     let look = button_look(pal, b.kind, b.danger);
     draw_button_body(ui, rect, look.fill);
+    let role = if b.kind == ButtonKind::Primary || rect.h >= gp::BTN_MAIN_DP * d - 1.5 * d { Role::PrimaryButton } else { Role::Button };
+    draw_button_label(ui, rect, b.label, role, Rgba::hex(look.words));
+}
+
+/// Neutral grey Secondary button of an alert or confirmation dialog (no glass, no rim).
+pub fn draw_secondary_button(ui: &mut Ui, rect: Rect, label: &str) {
+    let (pal, d) = (ui.pal(), ui.d());
+    ui.batch.rect(rect, Rgba::hex(if glass::is_dark(pal) { 0x363639 } else { 0xE5E5EA }), rect.h * 0.5);
+    let role = if rect.h >= gp::BTN_MAIN_DP * d - 1.5 * d { Role::PrimaryButton } else { Role::Button };
+    draw_button_label(ui, rect, label, role, Rgba::hex(pal.text));
+}
+
+/// A button inside a list row or card: flat in Modern, standard box in Classic.
+pub fn draw_nested_button(ui: &mut Ui, b: &Button, rect: Rect) {
+    let (pal, d) = (ui.pal(), ui.d());
+    let look = button_look(pal, b.kind, b.danger);
+    glass::draw_nested_body(ui.batch, pal, d, rect, look.fill);
+    let words = if look.fill.is_none() && b.danger { pal.error_text } else { look.words };
     let role = if b.kind == ButtonKind::Primary { Role::PrimaryButton } else { Role::Button };
-    let em = pal.px(role, d);
-    let room = (rect.w - 8.0 * d).max(8.0);
-    let w = ui.r.measure(b.label, em, room, pal.weight(role));
-    ui.r.text(ui.gl, ui.batch, b.label, rect.x + (rect.w - w) * 0.5, label_baseline(rect.y, rect.h, em), em, room, Rgba::hex(look.words), pal.weight(role));
+    draw_button_label(ui, rect, b.label, role, Rgba::hex(words));
 }
 
 /// A round button: a glass capsule the height of `rect` with a mark in its middle.
@@ -132,25 +157,13 @@ pub fn draw_switch(ui: &mut Ui, sw: Rect, on: bool) {
     let goal = if on { 1.0 } else { 0.0 };
     // Modern's knob slides from one end to the other with the tab mark's spring, the track
     // changing colour on the way (it is already at rest the first time the switch is seen).
-    let t = if pal.round { ui.motion.knob_state(sw.x, sw.y, goal).0 } else { goal };
+    let t = if pal.round && !pal.square { ui.motion.knob_state(sw.x, sw.y, goal).0 } else { goal };
     let (on_c, off_c) = (Rgba::hex(pal.switch_on), Rgba::hex(pal.off).with_alpha(pal.off_alpha));
     let mix = |k: usize| off_c.0[k] + (on_c.0[k] - off_c.0[k]) * t.clamp(0.0, 1.0);
     let track_c = Rgba([mix(0), mix(1), mix(2), mix(3)]);
     let batch = &mut *ui.batch;
     if pal.square {
-        // Classic's switch in Modern's box: a flat track with a thin edge, and a square
-        // half-width knob that sits at the free end (accent when on, grey when off).
-        let on_t = t.clamp(0.0, 1.0);
-        batch.rect(sw, Rgba::hex(pal.placeholder), 0.0);
-        let edge = Rgba::hex(pal.switch_off);
-        let acc = Rgba::hex(pal.accent);
-        let line = Rgba([edge.0[0] + (acc.0[0] - edge.0[0]) * on_t, edge.0[1] + (acc.0[1] - edge.0[1]) * on_t, edge.0[2] + (acc.0[2] - edge.0[2]) * on_t, 1.0]);
-        batch.outline(sw, line, 0.0, 1.2 * d);
-        let (kw, pad) = (sw.w * 0.5 - 2.0 * d, 2.0 * d);
-        let kx = sw.x + pad + (sw.w - kw - 2.0 * pad) * on_t;
-        let knob_off = Rgba::hex(pal.switch_off_knob);
-        let kc = Rgba([knob_off.0[0] + (acc.0[0] - knob_off.0[0]) * on_t, knob_off.0[1] + (acc.0[1] - knob_off.0[1]) * on_t, knob_off.0[2] + (acc.0[2] - knob_off.0[2]) * on_t, 1.0]);
-        batch.rect(Rect::new(kx, sw.y + pad, kw, sw.h - 2.0 * pad), kc, 0.0);
+        glass::draw_square_switch(batch, pal, d, sw, t.clamp(0.0, 1.0));
         return;
     }
     if pal.round {
@@ -228,7 +241,7 @@ fn draw_flat_chip(ui: &mut Ui, rect: Rect, label: &str, chosen: bool) {
     let (pal, d) = (ui.pal(), ui.d());
     ui.batch.rect(rect, if chosen { on_fill(pal) } else { ctl_fill(pal) }, rect.h * 0.5);
     let em = pal.px(Role::Chip, d);
-    let col = Rgba::hex(if chosen { pal.accent } else { pal.sub });
+    let col = Rgba::hex(if chosen { pal.accent } else { glass::chip_rest_ink(pal) });
     let room = (rect.w - 2.0 * gp::CHIP_PAD_DP * d).max(8.0);
     ui.r.text(ui.gl, ui.batch, label, rect.x + gp::CHIP_PAD_DP * d, label_baseline(rect.y, rect.h, em), em, room, col, pal.weight(Role::Chip));
 }
@@ -240,7 +253,7 @@ fn draw_glass_chip(ui: &mut Ui, rect: Rect, label: &str, chosen: bool) {
     let fill = ui.theme.control_fill();
     draw_capsule(ui.batch, pal, d, rect, fill, pal.bg);
     let col = if chosen {
-        draw_prominent_fill(ui.batch, d, rect, pal.main);
+        draw_prominent_fill(ui.batch, pal, d, rect, pal.main);
         Rgba::hex(pal.on_main)
     } else {
         Rgba::hex(pal.text)
@@ -292,31 +305,38 @@ pub fn draw_chips(ui: &mut Ui, row: &ChipRow, labels: &[&str], chosen: usize) {
 /// the chosen part with the tab mark's spring (Modern), and turns to the glass lens while a
 /// finger is on the control and while it travels.
 pub fn draw_segmented(ui: &mut Ui, seg: &gp::Segmented, labels: &[&str], active: usize) {
+    draw_segmented_optional(ui, seg, labels, Some(active));
+}
+
+/// The shared track with an optional active selection; actions without a thumb pass `None`.
+pub fn draw_segmented_optional(ui: &mut Ui, seg: &gp::Segmented, labels: &[&str], active: Option<usize>) {
     let (pal, d) = (ui.pal(), ui.d());
     let em = pal.px(Role::TabLabel, d);
     ui.batch.rect(seg.track, ctl_fill(pal), seg.track.h * 0.5);
-    let place = if pal.round { ui.motion.knob_at(seg.track.x, seg.track.y, active as f32) } else { active as f32 };
+    let place = active.map(|active| if pal.round && !pal.square { ui.motion.knob_at(seg.track.x, seg.track.y, active as f32) } else { active as f32 }).unwrap_or(0.0);
     let t0 = seg.thumbs[0];
     let thumb = Rect::new(t0.x + place * t0.w, t0.y, t0.w, t0.h);
     let mut lens_lift = -1.0f32;
-    let lift = if pal.round && !pal.square && ui.motion.lens_on() {
+    let lift = if active.is_some() && pal.round && !pal.square && ui.motion.lens_on() {
         ui.motion.lift_mark_follow((seg.track.x, seg.track.y, seg.track.w, seg.track.h), Some((seg.track.x, seg.track.y)), false)
     } else {
         0.0
     };
-    // The thumb has a small shadow of its own (the mockup's lift2): one shape, the same capsule
-    // swelling into the lens and settling back. Classic is flat: no shadow.
-    let shadow = (if pal.shadow_small > 0.2 { 0.30 } else { 0.14 }, 2.0, 8.0);
-    let shadow = if pal.square { None } else { Some(shadow) };
-    let rest = MarkRest { colour: Rgba::hex(pal.thumb).with_alpha(pal.thumb_alpha), dark: 0.0, alpha: pal.thumb_alpha, blur: holo_glass_draw::batch::LENS_BLUR, shadow };
-    draw_mark(ui.batch, pal, d, thumb, lift, 1.0, lens_body(pal), &rest);
+    if active.is_some() {
+        // The thumb has a small shadow of its own (the mockup's lift2): one shape, the same capsule
+        // swelling into the lens and settling back. Classic is flat: no shadow.
+        let shadow = (if pal.shadow_small > 0.2 { 0.30 } else { 0.14 }, 3.5, 8.0);
+        let shadow = if pal.square { None } else { Some(shadow) };
+        let rest = MarkRest { colour: Rgba::hex(pal.thumb).with_alpha(pal.thumb_alpha), dark: 0.0, alpha: pal.thumb_alpha, blur: holo_glass_draw::batch::LENS_BLUR, shadow };
+        draw_mark(ui.batch, pal, d, thumb, lift, 1.0, lens_body(pal), &rest);
+    }
     if lift > MARK_LIFT_MIN {
         lens_lift = lift;
     }
     for (i, label) in labels.iter().enumerate().take(seg.n) {
         let t = seg.thumbs[i];
         // The words take the chosen colour as the thumb arrives under them.
-        let near = (1.0 - (place - i as f32).abs()).clamp(0.0, 1.0);
+        let near = if active.is_some() { (1.0 - (place - i as f32).abs()).clamp(0.0, 1.0) } else { 0.0 };
         let (on_c, off_c) = (Rgba::hex(pal.text), Rgba::hex(if pal.round { pal.text } else { pal.sub }));
         let mix = |k: usize| off_c.0[k] + (on_c.0[k] - off_c.0[k]) * near;
         let room = (t.w - 8.0 * d).max(8.0);

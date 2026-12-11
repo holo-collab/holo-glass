@@ -287,14 +287,14 @@ fn draw_rows(c: &mut Ctx, b: &mut Batch) {
         lines[i] = crate::parts::wrap_two(c.r, v::ROWS_DESCS[i], em, g.text_w, pal.weight(Role::RowDesc)).0;
     }
     let l = rows_layout(&lines);
-    glass::draw_label(c.gl, c.r, b, pal, D, 0.0, l.label.y, l.label.w, v::ROWS_LABEL);
+    crate::parts::draw_section_label_box(c.gl, c.r, b, pal, D, 0.0, l.label.y, l.label.w, v::ROWS_LABEL);
     b.rect(Rect::new(l.card.x, l.card.y, l.card.w, l.card.h - D), Rgba::hex(pal.card), pal.r_card * D);
     for (i, (rect, g)) in l.rows.iter().copied().enumerate() {
         if i > 0 {
-            crate::settings_draw::rule_from(b, pal, D, rect, rect.y, g.text_x);
+            crate::parts::draw_card_divider_from(b, pal, D, rect, rect.y, g.text_x);
         }
         if i == 0 {
-            draw_grid_ends(b, pal, D, &g, Some(LineIcon::Palette), None);
+            crate::parts::draw_grid_ends(b, pal, D, &g, Some(LineIcon::Palette), 22.0, None, None);
             // The row has no end part here: its grid has none, so only the icon was drawn.
         }
         let desc = v::ROWS_DESCS[i];
@@ -303,7 +303,7 @@ fn draw_rows(c: &mut Ctx, b: &mut Batch) {
         let Some(e) = g.end else { continue };
         match i {
             1 => {
-                draw_row_chevron(b, pal, D, e);
+                crate::parts::draw_row_chevron(b, pal, D, e);
                 let value_w = c.r.measure(v::ROWS_VALUE, pal.px(Role::RowValue, D), 132.0 * D, pal.weight(Role::RowValue));
                 c.r.text(c.gl, b, v::ROWS_VALUE, row_value_right(e, D, false) - value_w, rect.y + rect.h * 0.5 + 0.36 * pal.px(Role::RowValue, D), pal.px(Role::RowValue, D), 132.0 * D, Rgba::hex(pal.sub), pal.weight(Role::RowValue));
             }
@@ -332,7 +332,7 @@ fn draw_list(c: &mut Ctx, b: &mut Batch) {
     let m = frame.panel;
     let shape = manga_core::motion::menu_shape(1.0, false, [m.x, m.y, m.w, m.h], gp::SHEET_R_DP * D, [m.x, m.y, m.w, m.h], gp::SHEET_R_DP * D);
     let live = manga_draw::glass::Live { materialise: shape.materialise, thickness: shape.thickness, ..Default::default() };
-    glass::draw_menu_frame_live(b, pal, D, m, shape.radius, c.fill(), c.under(), live);
+    crate::parts::draw_menu_frame_live(b, pal, D, m, shape.radius, Fill::Solid, c.under(), live);
     let names: Vec<String> = (1..=v::LIST_ROWS).map(|i| format!("{} {i}", v::LIST_NAME)).collect();
     let line = |i: usize| {
         let heading = v::LIST_HEADINGS.iter().position(|&h| h == i);
@@ -344,10 +344,17 @@ fn draw_list(c: &mut Ctx, b: &mut Batch) {
             downloaded: i == v::LIST_MARKED,
             heading: heading.is_some(),
             wrap: false,
+            lang: "",
+            error: false,
+            big: false,
+            reserve: 0.0,
+            cover: None,
+            end: crate::list_part::ListEnd::None,
+            quiet: false,
         }
     };
     let (ink, soft) = (Rgba::hex(pal.text), glass::glass_ink(pal, false));
-    let spec = crate::list_part::ListSpec { title: v::LIST_TITLE, count: v::LIST_COUNT, frame, row_h, scroll: 0.0, rows: v::LIST_ROWS, line: &line, bar_fill: c.fill(), bar_under: c.under() };
+    let spec = crate::list_part::ListSpec { title: v::LIST_TITLE, count: v::LIST_COUNT, frame, row_h, scroll: 0.0, rows: v::LIST_ROWS, line: &line, bar_fill: c.fill(), bar_under: c.under(), ends: crate::sheet_bar::BarEnds::default() };
     crate::list_part::draw_list(c.gl, c.r, b, c.st, pal, ink, soft, &spec);
 }
 
@@ -387,7 +394,7 @@ fn draw_sheet(c: &mut Ctx, b: &mut Batch) {
         if let Some(e) = g.end {
             glass::draw_check(b, e.x + e.w * 0.5, e.y + e.h * 0.5, 18.0 * D, 2.0 * D, Rgba::hex(pal.accent));
         }
-        let (t, _) = gp::row_baselines_dp(gp::ROW_MIN_TWO_DP, 0);
+        let (t, _) = crate::parts::row_base(pal, row.h / D, 0);
         c.r.text(c.gl, b, name, g.text_x, row.y + t * D, tem, g.text_w, ink, pal.weight(Role::RowTitle));
     }
     crate::parts::draw_button(c.gl, c.r, b, pal, D, cancel, v::SHEET_CANCEL, ButtonKind::Quiet, false);
@@ -565,21 +572,10 @@ fn draw_toast(c: &mut Ctx, b: &mut Batch) {
     // Holo Manga's message pill path: the words wrap, the pill is `glass_surface` with the
     // control glass.
     let emp = pal.px(Role::Chip, D);
-    let radius = if pal.round { (pill.h * 0.5).min(24.0 * D) } else { 0.0 };
-    glass::glass_surface(b, pal, D, pill, radius, c.fill(), c.under(), false);
-    let ink = glass::glass_ink(pal, false);
     let stop = action.map_or(pill.x + pill.w - 16.0 * D, |a| a.x - 12.0 * D);
     let room = (stop - (pill.x + 16.0 * D)).max(8.0);
     let wrapped = wrap_lines(c.r, v::TOAST_TEXT, emp, room, 3, pal.weight(Role::Chip));
-    let lh = 18.0 * D;
-    let first = pill.y + (pill.h - wrapped.len() as f32 * lh) * 0.5;
-    for (i, line) in wrapped.iter().enumerate() {
-        c.r.text(c.gl, b, line, pill.x + 16.0 * D, label_baseline(first + i as f32 * lh, lh, emp), emp, room, ink, pal.weight(Role::Chip));
-    }
-    if let Some(a) = action {
-        let w = c.r.measure(v::TOAST_ACTION, emp, a.w, pal.weight(Role::Chip));
-        c.r.text(c.gl, b, v::TOAST_ACTION, a.x + (a.w - w) * 0.5, label_baseline(a.y, a.h, emp), emp, a.w, Rgba::hex(pal.accent), pal.weight(Role::Button));
-    }
+    glass::draw_message_pill_lines(c.gl, c.r, b, pal, D, pill, action, &wrapped, v::TOAST_ACTION, 0.0, pal.round, c.fill(), c.under());
 }
 
 fn draw_progress(c: &mut Ctx, b: &mut Batch) {
