@@ -739,54 +739,53 @@ impl Renderer {
         let patched = self.press_rect.and_then(|r| press_patch(items, r, &self.press));
         let items = patched.as_deref().unwrap_or(items);
         let first = if self.captured { None } else { items.iter().position(needs_backdrop) };
-        match first {
-            None => self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, items, screen, clear),
-            Some(k) => {
-                // Capture splits:
-                // 1) At `k`: page before the first frost/glass piece.
-                // 2) Optionally at `g`: after header frost wash, before bar/menu glass.
-                // 3) Optionally at `ov`: after the navbar + icons/labels, before any lifted navbar lens overlay.
-                let mut cur = 0usize;
-                let mut drawn_any = false;
-                let g = items[k..].iter().position(|i| is_real_glass(i) && !is_lens(i)).map(|n| n + k).filter(|&g| g > k);
-                let after_g = g.unwrap_or(k);
-                let ov = items[after_g..].iter().position(is_overlay_lens).map(|n| n + after_g).filter(|&o| o > after_g);
-
-                let flush = |pass: &mut gpu::UiPass, slice: &[holo_glass_draw::batch::Instance], drawn: &mut bool| {
-                    let do_clear = clear && !*drawn;
-                    if !slice.is_empty() || do_clear {
-                        pass.draw(gl, &self.icons.tex, &self.glyphs.tex, slice, screen, do_clear);
-                        *drawn = true;
-                    }
-                };
-
-                flush(&mut self.pass, &items[cur..k], &mut drawn_any);
-                cur = k;
-
-                if let Some(g_at) = g {
-                    let regions = glass_strips(&items[cur..g_at], screen);
-                    self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
-                    flush(&mut self.pass, &items[cur..g_at], &mut drawn_any);
-                    cur = g_at;
+        if first.is_none() {
+            self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, items, screen, clear);
+        } else {
+            let flush = |pass: &mut gpu::UiPass, slice: &[holo_glass_draw::batch::Instance], drawn: &mut bool| {
+                let do_clear = clear && !*drawn;
+                if !slice.is_empty() || do_clear {
+                    pass.draw(gl, &self.icons.tex, &self.glyphs.tex, slice, screen, do_clear);
+                    *drawn = true;
                 }
-
-                if let Some(ov_at) = ov {
-                    // Back up over the lens's own glow shadow so it paints onto the bar instead of
-                    // smudging inside `u_grab` before the lens refracts the bar + icons.
-                    let ov_draw = if ov_at > cur && is_glow(&items[ov_at - 1]) { ov_at - 1 } else { ov_at };
-                    let pre_regions = glass_strips(&items[cur..ov_draw], screen);
-                    self.pass.capture_backdrop(gl, screen, &pre_regions, self.frost_radius);
-                    flush(&mut self.pass, &items[cur..ov_draw], &mut drawn_any);
-                    let ov_regions = glass_strips(&items[ov_at..], screen);
-                    self.pass.capture_backdrop(gl, screen, &ov_regions, self.frost_radius);
-                    flush(&mut self.pass, &items[ov_draw..], &mut drawn_any);
-                } else {
-                    let regions = glass_strips(&items[cur..], screen);
-                    self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
+            };
+            let mut cur = 0usize;
+            let mut drawn_any = false;
+            while cur < items.len() {
+                let Some(rel_k) = items[cur..].iter().position(needs_backdrop) else {
                     flush(&mut self.pass, &items[cur..], &mut drawn_any);
+                    break;
+                };
+                flush(&mut self.pass, &items[cur..cur + rel_k], &mut drawn_any);
+                cur += rel_k;
+                if is_overlay_lens(&items[cur]) {
+                    let end = cur + 1;
+                    let regions = glass_strips(&items[cur..end], screen);
+                    self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
+                    flush(&mut self.pass, &items[cur..end], &mut drawn_any);
+                    cur = end;
+                    continue;
                 }
-                self.captured = true;
+                let stop_on_real = !(is_real_glass(&items[cur]) && !is_lens(&items[cur]));
+                let next_g = if stop_on_real {
+                    items[cur + 1..].iter().position(|i| is_real_glass(i) && !is_lens(i)).map(|n| n + cur + 1)
+                } else {
+                    None
+                };
+                let next_ov = items[cur + 1..].iter().position(is_overlay_lens).map(|n| {
+                    let o = n + cur + 1;
+                    if o > cur + 1 && is_glow(&items[o - 1]) { o - 1 } else { o }
+                });
+                let end = match (next_g, next_ov) {
+                    (Some(g), Some(o)) => g.min(o),
+                    (a, b) => a.or(b).unwrap_or(items.len()),
+                };
+                let regions = glass_strips(&items[cur..end], screen);
+                self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
+                flush(&mut self.pass, &items[cur..end], &mut drawn_any);
+                cur = end;
             }
+            self.captured = true;
         }
         if items.is_empty() {
             return;

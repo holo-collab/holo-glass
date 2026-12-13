@@ -47,8 +47,8 @@ enum Op {
 }
 
 /// The most strips one capture blurs.
-/// Captures a frame keeps: header wash, glass bar, and lifted navbar overlay lens.
-const CAPTURES: usize = 3;
+/// Captures a frame keeps: header wash, top segmented lens, bar/menu glass, and navbar overlay lens.
+const CAPTURES: usize = 6;
 pub const MAX_REGIONS: usize = 4;
 
 /// One backdrop capture: the padded strips (screen pixels, at most `MAX_REGIONS`) and how far apart
