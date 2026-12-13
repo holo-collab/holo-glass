@@ -15,6 +15,9 @@ pub const KIND_GLASS: f32 = 4.0;
 /// `params.z` of a glass piece that is a tab mark: a lens (anything over 0.5 is) with a capsule's
 /// look of its own that it turns into continuously (see `Batch::glass_mark`).
 pub const GLASS_MARK: f32 = 2.0;
+/// `params.z` of a lifted navbar liquid-glass overlay lens drawn AFTER the bar and tab icons so
+/// the droplet refracts, magnifies, and disperses the icons, labels, and bar background beneath it.
+pub const GLASS_TAB_OVERLAY: f32 = 3.0;
 /// How much of the glass's usual blur a lens keeps: a small share, so the words and the track
 /// under it stay readable as they bend.
 pub const LENS_BLUR: f32 = 0.18;
@@ -443,6 +446,18 @@ impl Batch {
             [thickness, lens, fade, if dark { 1.0 } else { 0.0 }],
             [radius, blur, GLASS_MARK, KIND_GLASS],
             [rest_dark, rest_alpha, 0.0, density],
+        );
+    }
+
+    /// Lifted iOS Liquid Glass droplet drawn over the navbar's bar + icons + labels (`params.z` = 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn glass_tab_overlay(&mut self, r: Rect, radius: f32, tint: [f32; 4], dark: bool, density: f32, thickness: f32, lens: f32, fade: f32) {
+        self.push(
+            r,
+            tint,
+            [thickness, lens, fade, if dark { 1.0 } else { 0.0 }],
+            [sq(radius), 0.0, GLASS_TAB_OVERLAY, KIND_GLASS],
+            [0.0, 0.0, 0.0, density],
         );
     }
 

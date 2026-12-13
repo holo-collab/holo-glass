@@ -36,16 +36,17 @@ pub mod preset {
     pub const TOAST: (f32, f32) = (300.0, 34.641_016);
     /// The reader's and the player's bars: quick and critically damped, so they never bounce.
     pub const HUD: (f32, f32) = (420.0, 40.987_803);
-    pub const TAB_X: (f32, f32) = (420.0, 30.0);
+    pub const TAB_X: (f32, f32) = (560.0, 12.5);
     pub const MINI: (f32, f32) = (300.0, 28.0);
     pub const PRESS: (f32, f32) = (700.0, 34.0);
     pub const SCALE: (f32, f32) = (520.0, 22.0);
     /// A mouse's light: quick and never bouncing (the damping is critical).
     pub const HOVER: (f32, f32) = (1000.0, 63.0);
-    /// A tab mark swelling into its lens and settling back: critically damped and a little slower
-    /// than a mouse's light, so the whole change (size, tint, light edge) goes by a small step a
-    /// frame and never overshoots.
-    pub const MARK_LIFT: (f32, f32) = (300.0, 34.641_016);
+    /// Fast lift-up when a finger touches or a tab switch starts; gentle settle back into rest.
+    pub const MARK_LIFT_RISE: (f32, f32) = (500.0, 44.721_36);
+    /// A tab mark swelling into its lens and settling back: critically damped so it lingers
+    /// smoothly while landing before melting back into the flat capsule (~160 ms).
+    pub const MARK_LIFT: (f32, f32) = (420.0, 40.987_803);
 }
 
 /// One value chasing a target: `x` is where it is, `v` how fast it is going, `to` where it heads.

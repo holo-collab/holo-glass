@@ -190,8 +190,9 @@ vec4 glass(vec2 p, vec2 half_size) {
     // A tab mark (v_params.z of 2) is ONE shape from the flat capsule to the lens: its live
     // materialise is how much lens it is (0 the capsule, 1 the lens), its press slot carries how
     // strongly it is drawn at all, and the capsule's own look is in v_extra.xy (see below).
-    bool mark = v_params.z > 1.5;
-    float press = mark ? G_MARK_PRESS * mat_ : v_live.z;
+    bool overlay = v_params.z > 2.5;
+    bool mark = v_params.z > 1.5 && !overlay;
+    float press = mark ? G_MARK_PRESS * mat_ : (overlay ? 0.0 : v_live.z);
     bool dark = v_live.w > 0.5;
     float rad = min(v_params.x, min(half_size.x, half_size.y));
     float d = sd_round_rect(p, half_size, rad);
@@ -211,6 +212,40 @@ vec4 glass(vec2 p, vec2 half_size) {
     float t = clamp(-d / bevel, 0.0, 1.0);
     float hh = sqrt(2.0 * t - t * t);
     float bend = (1.0 - hh) * (1.0 - hh);
+    if (overlay) {
+        // Lifted iOS Liquid Glass droplet: flat clear magnified center (~1.07x), optical bevel
+        // shoulder & RGB chromatic dispersion confined to the outer ~10.5 dp rim, and crisp Fresnel
+        // hairline catchlight without washing out icons underneath.
+        float m_amt = clamp(mat_, 0.0, 1.0);
+        float ov_bevel = min(10.5 * dens, min(half_size.x, half_size.y) * 0.45);
+        float ov_t = clamp(-d / ov_bevel, 0.0, 1.0);
+        float ov_hh = sqrt(2.0 * ov_t - ov_t * ov_t);
+        float ov_bend = (1.0 - ov_hh) * (1.0 - ov_hh);
+        vec2 top_pos = vec2(gl_FragCoord.x, u_screen.y - gl_FragCoord.y);
+        vec2 mag = p * (0.072 * m_amt * (1.0 - 0.25 * ov_bend));
+        vec2 refr = n * (ov_bend * 10.5 * thick * m_amt * dens);
+        vec2 sample_top = top_pos - mag - refr;
+        vec2 at = vec2(sample_top.x, u_screen.y - sample_top.y) / u_screen;
+        vec2 disp = vec2(n.x, -n.y) * (ov_bend * 2.8 * thick * m_amt * dens) / u_screen;
+        vec3 sharp = vec3(
+            texture(u_grab, at + disp).r,
+            texture(u_grab, at).g,
+            texture(u_grab, at - disp).b
+        );
+        vec3 soft = texture(u_backdrop, at).rgb;
+        vec3 og = mix(sharp, soft, 0.02 + 0.04 * ov_bend);
+        og = sat(og, 1.12);
+        og = mix(og, v_color.rgb, v_color.a * m_amt);
+        float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
+        float outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
+        float shoulder = pow(1.0 - ov_t, 3.5);
+        float spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0))
+                   + shoulder * (0.04 + 0.08 * max(lit, 0.0));
+        float rim_mul = (dark ? 0.88 : 0.72) * m_amt;
+        og = clamp(og + vec3(spec * rim_mul), 0.0, 1.0);
+        float vis = smoothstep(0.0, 0.12, m_amt) * v_live.z;
+        return vec4(og, 1.0) * (inside * vis);
+    }
     bool flat_ = v_extra.z > 0.5;
     vec3 g = v_color.rgb;
     float a_out = v_color.a;
@@ -373,11 +408,12 @@ struct Target {
     fbo: glow::Framebuffer,
 }
 
-/// The pictures the frosted glass is made in: a half-size copy of the strips behind the glass,
-/// then a half-blurred and the blurred quarter-size one. Made once, replaced only when the screen changes size.
+/// The pictures the frosted glass is made in: a full-size sharp copy of the strips behind the
+/// glass, then a half-blurred and the blurred quarter-size one. Made once, replaced only when the screen changes size.
 struct Frost {
-    /// The quarter-size pictures' size; the copy is twice that.
+    /// The quarter-size pictures' size; the sharp copy is full screen size.
     size: (i32, i32),
+    screen: (i32, i32),
     grab: Target,
     tmp: Target,
     out: Target,
@@ -467,7 +503,7 @@ impl UiPass {
     pub fn capture_backdrop(&mut self, gl: &Gl, screen: (i32, i32), regions: &[Rect], blur_px: f32) {
         let (sw, sh) = (screen.0.max(1), screen.1.max(1));
         let size = ((sw + 3) / 4, (sh + 3) / 4);
-        if self.frost.as_ref().is_none_or(|f| f.size != size) {
+        if self.frost.as_ref().is_none_or(|f| f.size != size || f.screen != (sw, sh)) {
             if let Some(old) = self.frost.take() {
                 unsafe {
                     for t in [old.grab, old.tmp, old.out] {
@@ -476,7 +512,7 @@ impl UiPass {
                     }
                 }
             }
-            self.frost = Some(Frost { size, grab: Self::target(gl, (size.0 * 2, size.1 * 2)), tmp: Self::target(gl, size), out: Self::target(gl, size) });
+            self.frost = Some(Frost { size, screen: (sw, sh), grab: Self::target(gl, (sw, sh)), tmp: Self::target(gl, size), out: Self::target(gl, size) });
         }
         let Some(f) = self.frost.as_ref() else { return };
         // Two passes of nine taps: a tap every `step` texels of the quarter-size copy.
@@ -499,12 +535,15 @@ impl UiPass {
         unsafe {
             gl.disable(glow::BLEND);
             gl.disable(glow::SCISSOR_TEST);
-            // The strips of the screen, shrunk to a quarter.
+            // The strips of the screen, copied 1:1 into grab for crisp lens refraction.
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(f.grab.fbo));
-            // Shrunk to half here (each new pixel averages four); the blur's taps average four more.
             for q in texels {
-                gl.blit_framebuffer(q[0] * 4, q[1] * 4, q[2] * 4, q[3] * 4, q[0] * 2, q[1] * 2, q[2] * 2, q[3] * 2, glow::COLOR_BUFFER_BIT, glow::LINEAR);
+                let (x0, y0) = ((q[0] * 4).min(sw), (q[1] * 4).min(sh));
+                let (x1, y1) = ((q[2] * 4).min(sw), (q[3] * 4).min(sh));
+                if x1 > x0 && y1 > y0 {
+                    gl.blit_framebuffer(x0, y0, x1, y1, x0, y0, x1, y1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                }
             }
             // Blur across, then down, inside the same strips.
             gl.use_program(Some(self.blur));

@@ -299,6 +299,34 @@ pub fn draw_mark(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect, lift: f32
     batch.defer(from);
 }
 
+/// Swollen clear iOS Liquid Glass droplet drawn OVER the navbar's bar + icons + labels while
+/// `lift > MARK_LIFT_MIN`. Expands into a wide horizontal stadium pill (+26% wide, +15% tall so
+/// its top/bottom edges sit subtly proud of the bar track), casts an under-lens shadow onto the bar,
+/// and refracts + magnifies + disperses the icons, labels, and bar background beneath it.
+pub fn draw_tab_lens_overlay(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect, lift: f32, fade: f32) {
+    if lift <= MARK_LIFT_MIN || fade <= 0.002 {
+        return;
+    }
+    let lift = lift.clamp(0.0, 1.0);
+    let grow_x = 0.26 * lift;
+    let grow_y = 0.15 * lift;
+    let r = Rect::new(
+        mark.x - mark.w * grow_x * 0.5,
+        mark.y - mark.h * grow_y * 0.5,
+        mark.w * (1.0 + grow_x),
+        mark.h * (1.0 + grow_y),
+    );
+    let rad = r.w.min(r.h) * 0.5;
+    let dark = is_dark(pal);
+    let soft = 8.0 * d;
+    let sh_a = (if dark { 0.36 } else { 0.16 }) * lift * fade;
+    if sh_a > 0.002 {
+        batch.glow(Rect::new(r.x, r.y + 2.5 * d, r.w, r.h), Rgba::hex(pal.shadow).with_alpha(sh_a), rad, soft);
+    }
+    let tint = if dark { [0.22, 0.22, 0.25, 0.18] } else { [1.0, 1.0, 1.0, 0.16] };
+    batch.glass_tab_overlay(r, rad, tint, dark, d, LENS_BASE + 0.35 * lift, lift, fade);
+}
+
 /// The mark's shadow: the flat capsule's own (if it has one) turning into the lens's by `lift`.
 fn mark_shadow(batch: &mut Batch, pal: &Palette, d: f32, r: Rect, lift: f32, fade: f32, flat: Option<(f32, f32, f32)>) {
     if !pal.round || (pal.shadow_small <= 0.0 && pal.shadow_big <= 0.0) {

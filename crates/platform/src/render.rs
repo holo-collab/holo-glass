@@ -742,22 +742,48 @@ impl Renderer {
         match first {
             None => self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, items, screen, clear),
             Some(k) => {
-                // A header wash (frost) comes before the glass over it: the glass must see the
-                // page as washed, so the wash is drawn from its own capture and the glass takes
-                // a second one. Without a wash in front there is one capture.
+                // Capture splits:
+                // 1) At `k`: page before the first frost/glass piece.
+                // 2) Optionally at `g`: after header frost wash, before bar/menu glass.
+                // 3) Optionally at `ov`: after the navbar + icons/labels, before any lifted navbar lens overlay.
+                let mut cur = 0usize;
+                let mut drawn_any = false;
                 let g = items[k..].iter().position(|i| is_real_glass(i) && !is_lens(i)).map(|n| n + k).filter(|&g| g > k);
-                self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, &items[..k], screen, clear);
-                if let Some(g) = g {
-                    let regions = glass_strips(&items[k..g], screen);
+                let after_g = g.unwrap_or(k);
+                let ov = items[after_g..].iter().position(is_overlay_lens).map(|n| n + after_g).filter(|&o| o > after_g);
+
+                let flush = |pass: &mut gpu::UiPass, slice: &[holo_glass_draw::batch::Instance], drawn: &mut bool| {
+                    let do_clear = clear && !*drawn;
+                    if !slice.is_empty() || do_clear {
+                        pass.draw(gl, &self.icons.tex, &self.glyphs.tex, slice, screen, do_clear);
+                        *drawn = true;
+                    }
+                };
+
+                flush(&mut self.pass, &items[cur..k], &mut drawn_any);
+                cur = k;
+
+                if let Some(g_at) = g {
+                    let regions = glass_strips(&items[cur..g_at], screen);
                     self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
-                    self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, &items[k..g], screen, false);
-                    let regions = glass_strips(&items[g..], screen);
-                    self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
-                    self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, &items[g..], screen, false);
+                    flush(&mut self.pass, &items[cur..g_at], &mut drawn_any);
+                    cur = g_at;
+                }
+
+                if let Some(ov_at) = ov {
+                    // Back up over the lens's own glow shadow so it paints onto the bar instead of
+                    // smudging inside `u_grab` before the lens refracts the bar + icons.
+                    let ov_draw = if ov_at > cur && is_glow(&items[ov_at - 1]) { ov_at - 1 } else { ov_at };
+                    let pre_regions = glass_strips(&items[cur..ov_draw], screen);
+                    self.pass.capture_backdrop(gl, screen, &pre_regions, self.frost_radius);
+                    flush(&mut self.pass, &items[cur..ov_draw], &mut drawn_any);
+                    let ov_regions = glass_strips(&items[ov_at..], screen);
+                    self.pass.capture_backdrop(gl, screen, &ov_regions, self.frost_radius);
+                    flush(&mut self.pass, &items[ov_draw..], &mut drawn_any);
                 } else {
-                    let regions = glass_strips(&items[k..], screen);
+                    let regions = glass_strips(&items[cur..], screen);
                     self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
-                    self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, &items[k..], screen, false);
+                    flush(&mut self.pass, &items[cur..], &mut drawn_any);
                 }
                 self.captured = true;
             }
@@ -819,6 +845,15 @@ pub fn glass_strips(items: &[holo_glass_draw::batch::Instance], screen: (i32, i3
 /// A glass lens (a control's thumb or knob; see `Batch::glass_lens`).
 pub fn is_lens(i: &holo_glass_draw::batch::Instance) -> bool {
     i.params[3] == holo_glass_draw::batch::KIND_GLASS && i.params[2] > 0.5
+}
+
+/// A lifted navbar liquid-glass overlay lens (needs a recapture right after bar + icons).
+pub fn is_overlay_lens(i: &holo_glass_draw::batch::Instance) -> bool {
+    i.params[3] == holo_glass_draw::batch::KIND_GLASS && i.params[2] > 2.5
+}
+
+fn is_glow(i: &holo_glass_draw::batch::Instance) -> bool {
+    i.params[3] == holo_glass_draw::batch::KIND_SHAPE && i.params[2] > 0.0
 }
 
 /// Real glass that is not the flat kind: it takes a capture of the page behind it.

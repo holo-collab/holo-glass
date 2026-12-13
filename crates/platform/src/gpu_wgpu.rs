@@ -47,8 +47,8 @@ enum Op {
 }
 
 /// The most strips one capture blurs.
-/// Captures a frame keeps: the header wash, then the glass over it.
-const CAPTURES: usize = 2;
+/// Captures a frame keeps: header wash, glass bar, and lifted navbar overlay lens.
+const CAPTURES: usize = 3;
 pub const MAX_REGIONS: usize = 4;
 
 /// One backdrop capture: the padded strips (screen pixels, at most `MAX_REGIONS`) and how far apart
@@ -64,8 +64,9 @@ struct Capture {
 /// then a half-blurred and the blurred quarter-size one. Made once, replaced only when the screen
 /// size changes.
 struct FrostTargets {
-    /// Quarter-size picture's size; the copy is twice that.
+    /// Quarter-size picture's size; the sharp copy is full screen size.
     size: (u32, u32),
+    screen: (u32, u32),
     id: u64,
     grab: wgpu::TextureView,
     tmp: wgpu::TextureView,
@@ -74,7 +75,7 @@ struct FrostTargets {
     tmp_bind: wgpu::BindGroup,
 }
 
-fn frost_targets(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, samp: &wgpu::Sampler, format: wgpu::TextureFormat, size: (u32, u32)) -> FrostTargets {
+fn frost_targets(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, samp: &wgpu::Sampler, format: wgpu::TextureFormat, size: (u32, u32), screen: (u32, u32)) -> FrostTargets {
     let make = |size: (u32, u32)| {
         device
             .create_texture(&wgpu::TextureDescriptor {
@@ -99,9 +100,9 @@ fn frost_targets(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, samp: &w
             ],
         })
     };
-    let (grab, tmp, out) = (make((size.0 * 2, size.1 * 2)), make(size), make(size));
+    let (grab, tmp, out) = (make(screen), make(size), make(size));
     let (grab_bind, tmp_bind) = (bind(&grab), bind(&tmp));
-    FrostTargets { size, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), grab, tmp, out, grab_bind, tmp_bind }
+    FrostTargets { size, screen, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), grab, tmp, out, grab_bind, tmp_bind }
 }
 
 /// A blur quad: the padded region (x, y, w, h), then the step (x, y) and the size of the
@@ -252,8 +253,9 @@ fn glass(v: VOut, p: vec2<f32>, half_size: vec2<f32>) -> vec4<f32> {
     // A tab mark (params.z of 2) is ONE shape from the flat capsule to the lens: its live
     // materialise is how much lens it is (0 the capsule, 1 the lens), its press slot carries how
     // strongly it is drawn at all, and the capsule's own look is in extra.xy (see below).
-    let mark = v.params.z > 1.5;
-    let press = select(v.live.z, G_MARK_PRESS * mat, mark);
+    let overlay = v.params.z > 2.5;
+    let mark = v.params.z > 1.5 && !overlay;
+    let press = select(select(v.live.z, 0.0, overlay), G_MARK_PRESS * mat, mark);
     let dark = v.live.w > 0.5;
     let rad = min(v.params.x, min(half_size.x, half_size.y));
     let d = sd_round_rect(p, half_size, rad);
@@ -273,6 +275,35 @@ fn glass(v: VOut, p: vec2<f32>, half_size: vec2<f32>) -> vec4<f32> {
     let t = clamp(-d / bevel, 0.0, 1.0);
     let hh = sqrt(2.0 * t - t * t);
     let bend = (1.0 - hh) * (1.0 - hh);
+    if (overlay) {
+        let m_amt = clamp(mat, 0.0, 1.0);
+        let ov_bevel = min(10.5 * dens, min(half_size.x, half_size.y) * 0.45);
+        let ov_t = clamp(-d / ov_bevel, 0.0, 1.0);
+        let ov_hh = sqrt(2.0 * ov_t - ov_t * ov_t);
+        let ov_bend = (1.0 - ov_hh) * (1.0 - ov_hh);
+        let mag = p * (0.072 * m_amt * (1.0 - 0.25 * ov_bend));
+        let refr = n * (ov_bend * 10.5 * thick * m_amt * dens);
+        let at = (v.pos.xy - mag - refr) / screen.size;
+        let disp = n * (ov_bend * 2.8 * thick * m_amt * dens) / screen.size;
+        let sharp = vec3<f32>(
+            textureSampleLevel(grab, samp, at + disp, 0.0).r,
+            textureSampleLevel(grab, samp, at, 0.0).g,
+            textureSampleLevel(grab, samp, at - disp, 0.0).b
+        );
+        let soft = textureSampleLevel(backdrop, samp, at, 0.0).rgb;
+        var og = mix(sharp, soft, 0.02 + 0.04 * ov_bend);
+        og = sat(og, 1.12);
+        og = mix(og, v.color.rgb, v.color.a * m_amt);
+        let lit = dot(n, normalize(vec2<f32>(G_LIGHT_X, G_LIGHT_Y)));
+        let outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
+        let shoulder = pow(1.0 - ov_t, 3.5);
+        let spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0))
+                 + shoulder * (0.04 + 0.08 * max(lit, 0.0));
+        let rim_mul = select(0.72, 0.88, dark) * m_amt;
+        og = clamp(og + vec3<f32>(spec * rim_mul), vec3<f32>(0.0), vec3<f32>(1.0));
+        let vis = smoothstep(0.0, 0.12, m_amt) * v.live.z;
+        return vec4<f32>(og, 1.0) * (inside * vis);
+    }
     let flat = v.extra.z > 0.5;
     var g = v.color.rgb;
     var a_out = v.color.a;
@@ -647,7 +678,7 @@ impl Gl {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let frost = frost_targets(&device, &page_layout, &smooth, format, (1, 1));
+        let frost = frost_targets(&device, &page_layout, &smooth, format, (1, 1), (1, 1));
         let blur_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: (2 * CAPTURES * MAX_REGIONS * std::mem::size_of::<BlurInstance>()) as u64,
@@ -801,21 +832,21 @@ impl Gl {
         }
     }
 
-    /// Draws what was drawn so far into the half-size copy, only inside the regions, then
+    /// Draws what was drawn so far into the full-size sharp copy, only inside the regions, then
     /// blurs the regions across and down into the quarter-size backdrop.
     fn blur_regions(&self, enc: &mut wgpu::CommandEncoder, c: &Capture, slot: usize, before: &[Op], ui: Option<&wgpu::Buffer>, pages: Option<&wgpu::Buffer>, size: (u32, u32)) {
         let f = self.frost.borrow();
         let (qw, qh) = f.size;
-        let (gw, gh) = (qw * 2, qh * 2);
+        let (gw, gh) = f.screen;
         {
             let mut pass = begin_pass(enc, &f.grab, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
             pass.set_viewport(0.0, 0.0, gw as f32, gh as f32, 0.0, 1.0);
             pass.set_bind_group(0, &self.screen_bind, &[]);
             for r in &c.regions[..c.count] {
-                let x0 = ((r[0] / 2.0).floor().max(0.0) as u32).min(gw);
-                let y0 = ((r[1] / 2.0).floor().max(0.0) as u32).min(gh);
-                let x1 = (((r[0] + r[2]) / 2.0).ceil().max(0.0) as u32).min(gw);
-                let y1 = (((r[1] + r[3]) / 2.0).ceil().max(0.0) as u32).min(gh);
+                let x0 = (r[0].floor().max(0.0) as u32).min(gw);
+                let y0 = (r[1].floor().max(0.0) as u32).min(gh);
+                let x1 = ((r[0] + r[2]).ceil().max(0.0) as u32).min(gw);
+                let y1 = ((r[1] + r[3]).ceil().max(0.0) as u32).min(gh);
                 if x1 > x0 && y1 > y0 {
                     pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
                     self.play(&mut pass, before, ui, pages, size, true);
@@ -1041,10 +1072,11 @@ impl UiPass {
     /// show. `blur_px` is how far the blur reaches. The pictures it uses are made once and
     /// made again only when the screen size changes.
     pub fn capture_backdrop(&mut self, gl: &Gl, screen: (i32, i32), regions: &[Rect], blur_px: f32) {
-        let (sw, sh) = (screen.0.max(1) as f32, screen.1.max(1) as f32);
-        let size = ((screen.0.max(1) as u32).div_ceil(4), (screen.1.max(1) as u32).div_ceil(4));
-        if gl.frost.borrow().size != size {
-            *gl.frost.borrow_mut() = frost_targets(&gl.device, &gl.page_layout, &gl.smooth, gl.format, size);
+        let scr = (screen.0.max(1) as u32, screen.1.max(1) as u32);
+        let (sw, sh) = (scr.0 as f32, scr.1 as f32);
+        let size = (scr.0.div_ceil(4), scr.1.div_ceil(4));
+        if gl.frost.borrow().size != size || gl.frost.borrow().screen != scr {
+            *gl.frost.borrow_mut() = frost_targets(&gl.device, &gl.page_layout, &gl.smooth, gl.format, size, scr);
         }
         // Two passes of nine taps: a tap every `step` texels of the quarter-size copy.
         let step = (blur_px * 0.032).max(0.25);
