@@ -308,8 +308,7 @@ pub fn draw_tab_lens_overlay(batch: &mut Batch, pal: &Palette, d: f32, mark: Rec
         return;
     }
     let lift = lift.clamp(0.0, 1.0);
-    let grow_x = 0.26 * lift;
-    let grow_y = 0.15 * lift;
+    let (grow_x, grow_y) = if mark.w >= mark.h { (0.26 * lift, 0.15 * lift) } else { (0.15 * lift, 0.26 * lift) };
     let r = Rect::new(
         mark.x - mark.w * grow_x * 0.5,
         mark.y - mark.h * grow_y * 0.5,

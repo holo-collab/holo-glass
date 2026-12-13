@@ -68,7 +68,10 @@ struct FrostTargets {
     size: (u32, u32),
     screen: (u32, u32),
     id: u64,
+    grab_tex: wgpu::Texture,
+    snap_tex: wgpu::Texture,
     grab: wgpu::TextureView,
+    snap: wgpu::TextureView,
     tmp: wgpu::TextureView,
     out: wgpu::TextureView,
     grab_bind: wgpu::BindGroup,
@@ -76,20 +79,19 @@ struct FrostTargets {
 }
 
 fn frost_targets(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, samp: &wgpu::Sampler, format: wgpu::TextureFormat, size: (u32, u32), screen: (u32, u32)) -> FrostTargets {
-    let make = |size: (u32, u32)| {
-        device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default())
+    let make_tex = |size: (u32, u32), extra: wgpu::TextureUsages| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | extra,
+            view_formats: &[],
+        })
     };
+    let make = |size: (u32, u32)| make_tex(size, wgpu::TextureUsages::empty()).create_view(&Default::default());
     let bind = |view: &wgpu::TextureView| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -100,9 +102,13 @@ fn frost_targets(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, samp: &w
             ],
         })
     };
-    let (grab, tmp, out) = (make(screen), make(size), make(size));
+    let grab_tex = make_tex(screen, wgpu::TextureUsages::COPY_SRC);
+    let snap_tex = make_tex(screen, wgpu::TextureUsages::COPY_DST);
+    let grab = grab_tex.create_view(&Default::default());
+    let snap = snap_tex.create_view(&Default::default());
+    let (tmp, out) = (make(size), make(size));
     let (grab_bind, tmp_bind) = (bind(&grab), bind(&tmp));
-    FrostTargets { size, screen, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), grab, tmp, out, grab_bind, tmp_bind }
+    FrostTargets { size, screen, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), grab_tex, snap_tex, grab, snap, tmp, out, grab_bind, tmp_bind }
 }
 
 /// A blur quad: the padded region (x, y, w, h), then the step (x, y) and the size of the
@@ -136,8 +142,6 @@ pub struct Gl {
     hole_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
     frost: RefCell<FrostTargets>,
-    /// A 1x1 picture to bind where a pass must not read what it draws to.
-    blank: wgpu::TextureView,
     /// The four blur quads of a capture, written when the frame is encoded.
     blur_buf: wgpu::Buffer,
     smooth: wgpu::Sampler,
@@ -685,18 +689,6 @@ impl Gl {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let blank = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
         let max_tex = device.limits().max_texture_dimension_2d.max(2048);
         Gl {
             device,
@@ -713,7 +705,6 @@ impl Gl {
             hole_pipeline,
             blur_pipeline,
             frost: RefCell::new(frost),
-            blank,
             blur_buf,
             smooth,
             trilinear,
@@ -838,6 +829,13 @@ impl Gl {
         let f = self.frost.borrow();
         let (qw, qh) = f.size;
         let (gw, gh) = f.screen;
+        if slot > 0 {
+            enc.copy_texture_to_texture(
+                f.grab_tex.as_image_copy(),
+                f.snap_tex.as_image_copy(),
+                wgpu::Extent3d { width: gw, height: gh, depth_or_array_layers: 1 },
+            );
+        }
         {
             let mut pass = begin_pass(enc, &f.grab, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
             pass.set_viewport(0.0, 0.0, gw as f32, gh as f32, 0.0, 1.0);
@@ -1055,7 +1053,7 @@ impl UiPass {
                         ],
                     })
                 };
-                let (bind, replay) = (make(&frost.out, &frost.grab), make(&frost.out, &gl.blank));
+                let (bind, replay) = (make(&frost.out, &frost.grab), make(&frost.out, &frost.snap));
                 self.bound = Some((icons.id, glyphs.id, frost.id, bind.clone(), replay.clone()));
                 (bind, replay)
             }
