@@ -13,6 +13,7 @@ use super::TabShape;
 use holo_glass_draw::batch::Batch;
 use holo_glass_draw::{Rect, Rgba};
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 /// One drawing on the 24 grid.
 #[derive(Default)]
@@ -147,6 +148,102 @@ fn less(from: &[(f32, f32)], cut: &[(f32, f32)]) -> Vec<(f32, f32)> {
 /// Subsamples taken down each pixel row.
 const SUBS: usize = 4;
 
+/// Cached shapes for the five tabs (built once on the 24 grid).
+pub(crate) fn cached_shape(t: TabShape) -> &'static Shape {
+    static SHAPES: OnceLock<[Shape; 5]> = OnceLock::new();
+    let all = SHAPES.get_or_init(|| [
+        shape(TabShape::Books),
+        shape(TabShape::Bell),
+        shape(TabShape::Clock),
+        shape(TabShape::Compass),
+        shape(TabShape::Dots),
+    ]);
+    &all[t as usize]
+}
+
+/// Rasterizes `t` into a tightly packed `size x size` R8 alpha coverage mask (4x vertical
+/// supersampling + exact analytical horizontal coverage) so the renderer caches each filled
+/// tab icon once in the glyph atlas and draws it as 1 quad per frame instead of ~350 strips.
+pub(crate) fn rasterize_mask(t: TabShape, size: u32) -> Vec<u8> {
+    let w = size as usize;
+    if w == 0 {
+        return Vec::new();
+    }
+    let k = size as f32 / 24.0;
+    let s = cached_shape(t);
+    let to_px = |polys: &[Vec<(f32, f32)>]| -> Vec<Vec<(f32, f32)>> {
+        polys.iter().map(|p| p.iter().map(|&(x, y)| (x * k, y * k)).collect()).collect()
+    };
+    let (add, cut) = (to_px(&s.add), to_px(&s.cut));
+    let boxes: Vec<(f32, f32, f32, f32, f32)> = s.boxes.iter().map(|&(x0, y0, x1, y1, r)| (x0 * k, y0 * k, x1 * k, y1 * k, r * k)).collect();
+    let dots: Vec<(f32, f32, f32)> = s.dots.iter().map(|&(cx, cy, r)| (cx * k, cy * k, r * k)).collect();
+    let mut out = vec![0u8; w * w];
+    let mut cov_row = vec![0.0f32; w];
+    let mut a_spans: Vec<(f32, f32)> = Vec::new();
+    let mut c_spans: Vec<(f32, f32)> = Vec::new();
+    for row in 0..w {
+        cov_row.fill(0.0);
+        for sub in 0..SUBS {
+            let y = row as f32 + (sub as f32 + 0.5) / SUBS as f32;
+            a_spans.clear();
+            for p in &add {
+                stretches(p, y, &mut a_spans);
+            }
+            c_spans.clear();
+            for p in &cut {
+                stretches(p, y, &mut c_spans);
+            }
+            let mut spans = if a_spans.is_empty() {
+                Vec::new()
+            } else {
+                less(&joined(std::mem::take(&mut a_spans)), &joined(std::mem::take(&mut c_spans)))
+            };
+            for &(x0, y0, x1, y1, r0) in &boxes {
+                if y < y0 || y > y1 {
+                    continue;
+                }
+                let r = r0.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+                let dy = if y < y0 + r {
+                    (y0 + r) - y
+                } else if y > y1 - r {
+                    y - (y1 - r)
+                } else {
+                    0.0
+                };
+                let inset = if dy > 0.0 { r - (r * r - dy * dy).max(0.0).sqrt() } else { 0.0 };
+                let (l, rr) = (x0 + inset, x1 - inset);
+                if rr > l {
+                    spans.push((l, rr));
+                }
+            }
+            for &(cx, cy, r) in &dots {
+                let dy = (y - cy).abs();
+                if dy < r {
+                    let dx = (r * r - dy * dy).max(0.0).sqrt();
+                    spans.push((cx - dx, cx + dx));
+                }
+            }
+            if spans.is_empty() {
+                continue;
+            }
+            for (l, rr) in joined(spans) {
+                let px0 = (l.floor() as isize).max(0) as usize;
+                let px1 = (rr.ceil() as isize).clamp(0, w as isize) as usize;
+                for px in px0..px1 {
+                    let ol = (rr.min((px + 1) as f32) - l.max(px as f32)).max(0.0);
+                    cov_row[px] += ol;
+                }
+            }
+        }
+        let base = row * w;
+        let inv = 255.0 / SUBS as f32;
+        for px in 0..w {
+            out[base + px] = (cov_row[px] * inv).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
 /// Draws `t` filled in `col`, `size` pixels across, centred on (`cx`, `cy`).
 ///
 /// The batch has no polygon fill, so the shape is painted one whole pixel row at a time. In each
@@ -157,7 +254,7 @@ const SUBS: usize = 4;
 pub(crate) fn draw(batch: &mut Batch, t: TabShape, cx: f32, cy: f32, size: f32, col: Rgba) {
     let k = size / 24.0;
     let (ox, oy) = (cx - size * 0.5, cy - size * 0.5);
-    let s = shape(t);
+    let s = cached_shape(t);
     for &(x0, y0, x1, y1, r) in &s.boxes {
         batch.rect(Rect::new(ox + x0 * k, oy + y0 * k, (x1 - x0) * k, (y1 - y0) * k), col, r * k);
     }

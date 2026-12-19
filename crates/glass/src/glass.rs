@@ -589,9 +589,12 @@ pub fn draw_lock(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
 #[allow(clippy::too_many_arguments)]
 pub fn draw_header_edge(batch: &mut Batch, _pal: &Palette, rect: Rect, solid: f32, row_bottom: f32, ease: f32, status: f32, frosted: bool, page: u32, amount: f32) {
     if frosted {
-        batch.frost_fade(rect, Rgba::hex(page).with_alpha(amount.clamp(0.02, 1.0)), solid);
-        if row_bottom > status && status > 0.0 {
-            let a = amount.clamp(0.02, 1.0);
+        let a = amount.clamp(0.02, 1.0);
+        let solid_row = row_bottom > status && status > 0.0;
+        if !(solid_row && a >= 0.999) {
+            batch.frost_fade(rect, Rgba::hex(page).with_alpha(a), solid);
+        }
+        if solid_row {
             batch.rect(Rect::new(rect.x, rect.y, rect.w, row_bottom), Rgba::hex(page).with_alpha(a), 0.0);
             draw_edge_fade_at(batch, rect.x, rect.w, rect.y + row_bottom, rect.y + row_bottom + ease, page, a);
         }
@@ -616,23 +619,16 @@ pub fn draw_edge_fade(batch: &mut Batch, width: f32, from: f32, to: f32, page: u
 }
 
 /// `draw_edge_fade` over the width `w` from `x`, at `strength` (0..1).
+/// Emits a single GPU smoothstep gradient quad (`Batch::fade_y`) instead of dozens of 1px strips.
 pub fn draw_edge_fade_at(batch: &mut Batch, x: f32, w: f32, from: f32, to: f32, page: u32, strength: f32) {
     let len = (to - from).abs();
-    if len < 1.0 {
+    if len < 1.0 || strength <= 0.001 {
         return;
     }
-    let steps = (len.round() as usize).clamp(4, 120);
-    let dir = if to > from { 1.0 } else { -1.0 };
-    let mut at = from.round();
-    for i in 0..steps {
-        let next = (from + dir * len * (i + 1) as f32 / steps as f32).round();
-        let u = (i as f32 + 0.5) / steps as f32;
-        let a = (1.0 - u * u * (3.0 - 2.0 * u)) * strength;
-        let (y0, y1) = if dir > 0.0 { (at, next) } else { (next, at) };
-        if y1 - y0 >= 0.5 {
-            batch.rect(Rect::new(x, y0, w, y1 - y0), Rgba::hex(page).with_alpha(a), 0.0);
-        }
-        at = next;
+    let y0 = from.min(to).round();
+    let y1 = from.max(to).round();
+    if y1 - y0 >= 0.5 {
+        batch.fade_y(Rect::new(x, y0, w, y1 - y0), Rgba::hex(page).with_alpha(strength), to > from);
     }
 }
 
@@ -834,13 +830,11 @@ mod fade_step_tests {
         for (len, strength) in [(24.0_f32 * 3.0, 1.0_f32), (24.0, 0.85), (72.0, 0.5)] {
             let mut b = Batch::new();
             draw_edge_fade_at(&mut b, 0.0, 100.0, 100.0, 100.0 + len, 0x000000, strength);
-            let alphas: Vec<f32> = b.instances().iter().map(|i| i.color[3]).collect();
-            assert!(alphas.len() as f32 >= len.min(120.0) * 0.5, "{len}: strips of a pixel or two, got {}", alphas.len());
-            for w in alphas.windows(2) {
-                assert!((w[0] - w[1]).abs() <= 0.06, "{len}: a step of {} between neighbouring strips", (w[0] - w[1]).abs());
-            }
-            let rows: Vec<f32> = b.instances().iter().map(|i| i.rect[3]).collect();
-            assert!(rows.iter().all(|h| *h <= 3.01), "{len}: no strip taller than three pixels");
+            assert_eq!(b.instances().len(), 1, "{len}: single analytical smoothstep fade quad");
+            let inst = b.instances()[0];
+            assert!((inst.color[3] - strength).abs() < 1e-5);
+            assert!((inst.rect[3] - len).abs() < 1.0);
+            assert!(inst.uv[0] > 0.5 && inst.uv[1] > 0.0);
         }
     }
 }

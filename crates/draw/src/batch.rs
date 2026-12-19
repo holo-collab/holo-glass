@@ -315,6 +315,14 @@ impl Batch {
         self.push(r, color.premul(), [0.0; 4], [sq(radius), 0.0, 0.0, KIND_SHAPE], [0.0; 4]);
     }
 
+    /// A flat rectangle whose opacity eases smoothly from `color`'s alpha at one vertical edge
+    /// to zero at the opposite edge using a cubic smoothstep (single GPU quad instead of dozens
+    /// of 1-pixel strips). `top_to_bottom == true` is opaque at top and transparent at bottom.
+    pub fn fade_y(&mut self, r: Rect, color: Rgba, top_to_bottom: bool) {
+        let dir = if top_to_bottom { 1.0 } else { -1.0 };
+        self.push(r, color.premul(), [1.0, dir, 0.0, 0.0], [0.0, 0.0, 0.0, KIND_SHAPE], [0.0; 4]);
+    }
+
     /// A rounded rectangle that square mode leaves alone: a miniature of the other look inside a picture
     /// (Appearance's Modern tile on Classic's flat page).
     pub fn rect_raw(&mut self, r: Rect, color: Rgba, radius: f32) {

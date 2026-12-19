@@ -360,6 +360,11 @@ void main() {
         o = c;
         return;
     }
+    if (v_params.x <= 0.0 && v_params.y <= 0.0 && v_params.z <= 0.0 && v_extra.w <= 0.5 && v_live.x > 0.5) {
+        float t = v_live.y < 0.0 ? 1.0 - v_local.y / max(v_size.y, 1.0) : v_local.y / max(v_size.y, 1.0);
+        o = v_color * (1.0 - t * t * (3.0 - 2.0 * t));
+        return;
+    }
     float d = sd_round_rect(p, half_size, v_params.x);  // shape
     if (v_extra.w > 0.5) {                              // own radii: top in params.x, bottom in extra.z
         d = sd_round_rect_tb(p, half_size, v_params.x, v_extra.z);

@@ -214,6 +214,8 @@ pub struct Renderer {
     cfg: RendererConfig,
     glyphs: Atlas,
     glyph_keys: HashMap<(char, u32, Weight), Option<GlyphSlot>>,
+    /// Cached R8 icon masks stored inside the glyph atlas (1 quad per icon instead of hundreds of scanline rects).
+    mask_keys: HashMap<(u64, u32, u32), [f32; 4]>,
     /// The tallest the letter atlas may grow (the chip's limit, or `GLYPH_ATLAS_MAX_H`).
     glyph_max_h: u32,
     /// Makes a texture taller (replaceable so a test can report a failure).
@@ -311,6 +313,7 @@ impl Renderer {
             evict_pending: false,
             cfg,
             glyph_keys: HashMap::new(),
+            mask_keys: HashMap::new(),
             // Regular is needed by every screen (and for line heights): load it now.
             fonts: [None, Some(fonts::load_weight(Weight::Regular)), None, None],
             last_log: Instant::now() - Duration::from_secs(60),
@@ -366,6 +369,7 @@ impl Renderer {
         let (w, h) = self.glyphs.packer.size();
         let room = (w as u64 * h as u64) / 2;
         let mut all: Vec<((char, u32, Weight), Option<GlyphSlot>)> = self.glyph_keys.drain().collect();
+        self.mask_keys.clear();
         all.sort_by_key(|(_, s)| std::cmp::Reverse(s.map_or(u64::MAX, |g| g.last)));
         self.glyphs.packer.reset();
         self.glyphs.full = false;
@@ -400,6 +404,52 @@ impl Renderer {
         self.glyphs.packer.reset();
         self.glyphs.full = false;
         self.glyph_keys = HashMap::new();
+        self.mask_keys.clear();
+    }
+
+    /// Draws an R8 coverage mask cached inside the glyph atlas (padded by 1 transparent texel on
+    /// every side so linear filtering never bleeds). Returns `true` if queued as a single glyph quad.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mask(&mut self, gl: &Gl, batch: &mut Batch, key: u64, w: u32, h: u32, x: f32, y: f32, color: Rgba, build: impl FnOnce() -> Vec<u8>) -> bool {
+        if w == 0 || h == 0 {
+            return true;
+        }
+        if self.evict_pending {
+            self.evict_glyphs(gl);
+        }
+        let mk = (key, w, h);
+        let uv = if let Some(&uv) = self.mask_keys.get(&mk) {
+            uv
+        } else {
+            let (pw, ph) = (w + 2, h + 2);
+            let (aw, _) = self.glyphs.packer.size();
+            if pw > aw || ph > self.glyph_max_h {
+                return false;
+            }
+            let src = build();
+            if src.len() != (w * h) as usize {
+                return false;
+            }
+            let mut padded = vec![0u8; (pw * ph) as usize];
+            for row in 0..h as usize {
+                let dst_off = (row + 1) * pw as usize + 1;
+                let src_off = row * w as usize;
+                padded[dst_off..dst_off + w as usize].copy_from_slice(&src[src_off..src_off + w as usize]);
+            }
+            let mut raw_uv = self.glyphs.put(gl, pw, ph, &padded);
+            while raw_uv.is_none() && self.grow_glyphs(gl) {
+                raw_uv = self.glyphs.put(gl, pw, ph, &padded);
+            }
+            let Some(raw_uv) = raw_uv else {
+                self.redraw = true;
+                return false;
+            };
+            let uv = [raw_uv[0] + 1.0, raw_uv[1] + 1.0, raw_uv[2] - 1.0, raw_uv[3] - 1.0];
+            self.mask_keys.insert(mk, uv);
+            uv
+        };
+        batch.glyph(Rect::new(x, y, w as f32, h as f32), uv, color);
+        true
     }
 
     pub fn wants_redraw(&self) -> bool {
@@ -738,6 +788,8 @@ impl Renderer {
         }
         let patched = self.press_rect.and_then(|r| press_patch(items, r, &self.press));
         let items = patched.as_deref().unwrap_or(items);
+        let promoted = if self.captured { None } else { promote_solid_glass(items, screen) };
+        let items = promoted.as_deref().unwrap_or(items);
         let first = if self.captured { None } else { items.iter().position(needs_backdrop) };
         if first.is_none() {
             self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, items, screen, clear);
@@ -768,7 +820,10 @@ impl Renderer {
                 }
                 let stop_on_real = !(is_real_glass(&items[cur]) && !is_lens(&items[cur]));
                 let next_g = if stop_on_real {
-                    items[cur + 1..].iter().position(|i| is_real_glass(i) && !is_lens(i)).map(|n| n + cur + 1)
+                    let frost_r = items[cur].rect;
+                    items[cur + 1..].iter().position(|i| {
+                        is_real_glass(i) && !is_lens(i) && rects_overlap(frost_r, i.rect)
+                    }).map(|n| n + cur + 1)
                 } else {
                     None
                 };
@@ -865,6 +920,95 @@ pub fn is_real_glass(i: &holo_glass_draw::batch::Instance) -> bool {
 pub fn needs_backdrop(i: &holo_glass_draw::batch::Instance) -> bool {
     use holo_glass_draw::batch::{KIND_FROST, KIND_GLASS};
     i.params[3] == KIND_FROST || (i.params[3] == KIND_GLASS && i.extra[2] < 0.5)
+}
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+fn rect_contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    outer[0] <= inner[0] + 0.5
+        && outer[1] <= inner[1] + 0.5
+        && outer[0] + outer[2] >= inner[0] + inner[2] - 0.5
+        && outer[1] + outer[3] >= inner[1] + inner[3] - 0.5
+}
+
+fn is_opaque_flat_rect(i: &holo_glass_draw::batch::Instance) -> bool {
+    i.params[3] == holo_glass_draw::batch::KIND_SHAPE
+        && i.params[0] <= 0.0
+        && i.params[1] <= 0.0
+        && i.params[2] <= 0.0
+        && i.uv[0] <= 0.5
+        && i.extra[3] <= 0.5
+        && i.color[3] >= 0.999
+}
+
+/// If a resting glass control (`!is_lens && !is_overlay_lens && extra.z < 0.5`) sits strictly
+/// inside an opaque flat background rect with no non-shadow items drawn over that rect inside
+/// the control's visible screen bounds, its blurred & refracted backdrop is mathematically that
+/// single uniform colour. Promoting it to pixel-exact `glass_flat` eliminates the entire backdrop
+/// capture strip and texture fetches for solid-backed headers, switches, and chips on every screen.
+fn promote_solid_glass(items: &[holo_glass_draw::batch::Instance], screen: (i32, i32)) -> Option<Vec<holo_glass_draw::batch::Instance>> {
+    let (sw, sh) = (screen.0.max(1) as f32, screen.1.max(1) as f32);
+    let mut out: Option<Vec<holo_glass_draw::batch::Instance>> = None;
+    for (idx, it) in items.iter().enumerate() {
+        if !is_real_glass(it) || is_lens(it) || is_overlay_lens(it) {
+            continue;
+        }
+        let g = it.rect;
+        // Clip to the visible screen: horizontally scrolled chips overhanging a screen edge
+        // still only sample the opaque solid background inside the viewport.
+        let gx0 = g[0].max(0.0);
+        let gy0 = g[1].max(0.0);
+        let gx1 = (g[0] + g[2]).min(sw);
+        let gy1 = (g[1] + g[3]).min(sh);
+        if gx1 <= gx0 || gy1 <= gy0 {
+            continue;
+        }
+        let vis = [gx0, gy0, gx1 - gx0, gy1 - gy0];
+        let mut solid_bg: Option<[f32; 3]> = None;
+        for prev in items[..idx].iter().rev() {
+            if is_opaque_flat_rect(prev) && rect_contains(prev.rect, vis) {
+                solid_bg = Some([prev.color[0], prev.color[1], prev.color[2]]);
+                break;
+            }
+            if is_glow(prev) || prev.color[3] <= 0.001 {
+                continue;
+            }
+            if rects_overlap(prev.rect, vis) {
+                break;
+            }
+        }
+        let Some(u) = solid_bg else { continue };
+        let dens = it.extra[3].max(0.01);
+        let mat = it.uv[1];
+        let h_dp = g[3] / dens;
+        let big = (h_dp / 200.0).clamp(0.0, 1.0);
+        let t_big = ((h_dp - 100.0) / 60.0).clamp(0.0, 1.0);
+        let bigx = t_big * t_big * (3.0 - 2.0 * t_big);
+        let fx = bigx.max((-it.extra[2]).max(0.0));
+        let l = u[0] * 0.299 + u[1] * 0.587 + u[2] * 0.114;
+        let g_sat = 1.0 + 0.35 * holo_glass_draw::glass::K;
+        let u_sat = [
+            l + (u[0] - l) * g_sat,
+            l + (u[1] - l) * g_sat,
+            l + (u[2] - l) * g_sat,
+        ];
+        let base_tint = (it.color[3] * (1.0 + 0.7 * big)).min(0.8);
+        let share = bigx.max(0.55 * fx);
+        let tint_k = base_tint + (0.88 - base_tint) * share;
+        let k = tint_k * mat;
+        let buf = out.get_or_insert_with(|| items.to_vec());
+        let dst = &mut buf[idx];
+        dst.color = [
+            u_sat[0] + (it.color[0] - u_sat[0]) * k,
+            u_sat[1] + (it.color[1] - u_sat[1]) * k,
+            u_sat[2] + (it.color[2] - u_sat[2]) * k,
+            1.0,
+        ];
+        dst.extra[2] = 1.0;
+    }
+    out
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
