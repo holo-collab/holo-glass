@@ -15,8 +15,15 @@ pub enum Weight {
 }
 
 #[cfg(target_os = "android")]
-const FALLBACK: &[(&str, u32)] = &[("NotoSansCJK-Regular.ttc", 0), ("DroidSansFallback.ttf", 0)];
-/// Fonts that cover Japanese, Chinese and Korean: Linux's Noto, Windows' own, then Droid.
+const FALLBACK: &[(&str, u32)] = &[
+    ("NotoSansCJK-Regular.ttc", 0),
+    ("NotoSansCJK-VF.ttc", 0),
+    ("NotoSansDevanagari-Regular.ttf", 0),
+    ("NotoSansDevanagari-VF.ttf", 0),
+    ("NotoSansDevanagariUI-Regular.ttf", 0),
+    ("DroidSansFallback.ttf", 0),
+];
+/// Fonts that cover Japanese, Chinese, Korean and Devanagari (Hindi): Linux's Noto, Windows' own, Apple's, then Droid.
 #[cfg(not(target_os = "android"))]
 const FALLBACK: &[(&str, u32)] = &[
     ("NotoSansCJK-Regular.ttc", 0),
@@ -25,16 +32,29 @@ const FALLBACK: &[(&str, u32)] = &[
     // Noto Sans JP, a single file for Japanese: what the iPhone app packs beside its program.
     ("NotoSansJP-Regular.ttf", 0),
     ("NotoSansJP[wght].ttf", 0),
+    // Devanagari (Hindi) on Linux, bundled, Windows, macOS and iOS.
+    ("NotoSansDevanagari-Regular.ttf", 0),
+    ("NotoSansDevanagari-VF.ttf", 0),
+    ("Lohit-Devanagari.ttf", 0),
+    ("Nirmala.ttf", 0),
+    ("NirmalaS.ttf", 0),
+    ("mangal.ttf", 0),
     ("YuGothR.ttc", 0),
     ("msgothic.ttc", 0),
     ("malgun.ttf", 0),
     ("msyh.ttc", 0),
     ("DroidSansFallbackFull.ttf", 0),
     ("DroidSansFallback.ttf", 0),
-    // The Mac's: Hiragino Sans for Japanese, then Korean, Chinese and a broad catch-all.
+    // Apple (macOS & iOS): Japanese, Korean, Chinese, Devanagari and catch-all.
     ("ヒラギノ角ゴシック W3.ttc", 0),
+    ("HiraginoKakuGothic.ttc", 0),
     ("AppleSDGothicNeo.ttc", 0),
     ("Hiragino Sans GB.ttc", 0),
+    ("PingFang.ttc", 0),
+    ("PingFangUI.ttc", 0),
+    ("Kohinoor.ttc", 0),
+    ("Devanagari Sangam MN.ttc", 0),
+    ("DevanagariSangamMN.ttc", 0),
     ("Arial Unicode.ttf", 0),
 ];
 
@@ -124,6 +144,12 @@ fn font_dirs() -> Vec<PathBuf> {
             }
             dirs.push(PathBuf::from("/Library/Fonts"));
             dirs.push(PathBuf::from("/System/Library/Fonts"));
+        } else if cfg!(target_os = "ios") {
+            dirs.push(PathBuf::from("/System/Library/Fonts/Core"));
+            dirs.push(PathBuf::from("/System/Library/Fonts/LanguageSupport"));
+            dirs.push(PathBuf::from("/System/Library/Fonts/AppFonts"));
+            dirs.push(PathBuf::from("/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate"));
+            dirs.push(PathBuf::from("/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved"));
         } else {
             if let Some(h) = std::env::var_os("HOME") {
                 dirs.push(PathBuf::from(&h).join(".local/share/fonts"));

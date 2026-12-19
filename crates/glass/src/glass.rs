@@ -760,11 +760,11 @@ pub fn draw_book_mark(batch: &mut Batch, pal: &Palette, rect: Rect) {
 /// and the image itself at `rad` (square in Classic). Returns `true` if `key` was drawn.
 pub fn draw_cover_thumb(r: &mut Renderer, batch: &mut Batch, pal: &Palette, rect: Rect, rad: f32, key: &str) -> bool {
     let rad = if pal.square || !pal.round { 0.0 } else { rad };
-    batch.rect(rect, Rgba::hex(pal.placeholder), rad);
     if let Some(uv) = r.icon_uv(key) {
         batch.image(rect, uv, rad, 1.0);
         return true;
     }
+    batch.rect(rect, Rgba::hex(pal.placeholder), rad);
     draw_book_mark(batch, pal, rect);
     false
 }
