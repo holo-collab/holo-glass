@@ -1,9 +1,13 @@
 //! The graphics calls the renderer and the page drawing need, on OpenGL ES 3 (the phone).
 //! `gpu_wgpu.rs` has the same functions on wgpu (Vulkan, DirectX 12, Metal) for desktop.
 
+use crate::tier::GlassTier;
 use glow::HasContext;
 use holo_glass_draw::Rect;
 use holo_glass_draw::batch::Instance;
+
+/// No-op on legacy GLES3 (all shipping platforms use wgpu; Renderer handles Fake tier directly).
+pub fn set_glass_tier(_gl: &Gl, _tier: GlassTier) {}
 
 /// What the drawing code is handed to reach the graphics chip.
 pub type Gl = glow::Context;
@@ -305,8 +309,17 @@ vec4 glass(vec2 p, vec2 half_size) {
         return mix(rest_pm, lens_pm, lens) * (inside * v_live.z);
     }
     if (flat_) {
+        bool fake_glass = v_extra.z > 1.5;
+        if (fake_glass) {
+            float v_pos = clamp(0.5 - p.y / max(v_size.y, 1.0), 0.0, 1.0);
+            light += (dark ? 0.068 : 0.032) * v_pos * v_pos * mat_;
+        }
         // Premultiplied: the colour at its strength, the light added on top of it.
         float add = max(light, 0.0);
+        if (fake_glass) {
+            vec3 rgb = clamp(g * a_out + vec3(light), 0.0, 1.0);
+            return vec4(rgb, clamp(a_out + add, 0.0, 1.0)) * inside;
+        }
         return vec4(clamp(g * a_out + vec3(add), 0.0, 1.0), clamp(a_out + add, 0.0, 1.0)) * inside;
     }
     return vec4(clamp(g + vec3(light), 0.0, 1.0) * inside, inside);

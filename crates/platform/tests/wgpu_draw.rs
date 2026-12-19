@@ -182,3 +182,73 @@ fn a_fading_frost_is_blurred_at_the_top_and_gone_at_the_bottom() {
     let bottom = at(&px, 15, 31);
     assert!(bottom[0] > 230 && bottom[2] < 25, "the page itself at the bottom: {bottom:?}");
 }
+
+#[test]
+fn lite_glass_blurs_backdrop_with_single_tap_shader() {
+    let Some(gl) = Gl::headless() else { return };
+    let cfg = holo_glass_platform::render::RendererConfig { image_atlas: (64, 64), image_atlas_max_h: 64, glyph_atlas: (64, 64) };
+    let mut r = holo_glass_platform::render::Renderer::new(&gl, cfg);
+    r.glass_tier = holo_glass_platform::GlassTier::Lite;
+    let scr = (160i32, 160i32);
+    let mut b = Batch::new();
+    b.rect(Rect::new(0.0, 0.0, 80.0, 160.0), Rgba::hex(0xFF0000), 0.0);
+    b.rect(Rect::new(80.0, 0.0, 80.0, 160.0), Rgba::hex(0x0000FF), 0.0);
+    b.glass_frosted(
+        Rect::new(20.0, 50.0, 120.0, 60.0),
+        20.0,
+        holo_glass_draw::glass::tint(true),
+        true,
+        1.0,
+        holo_glass_draw::glass::Live::default(),
+        0.0,
+    );
+    r.begin_frame();
+    r.draw(&gl, &b, scr);
+    let px = gl.capture((scr.0 as u32, scr.1 as u32));
+    let seam = |x: usize, y: usize| {
+        let i = (y * scr.0 as usize + x) * 4;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    let mid = seam(79, 80);
+    // At the red/blue seam under Lite glass, both red and blue channels must bleed through softly.
+    assert!(mid[0] > 25 && mid[2] > 25, "expected blurred seam under Lite glass, got {mid:?}");
+    let rim = seam(80, 51);
+    assert!(rim[0] > mid[0] || rim[1] > mid[1], "expected specular rim on Lite glass, rim={rim:?} mid={mid:?}");
+}
+
+#[test]
+fn fake_glass_draws_translucent_specular_without_backdrop_capture() {
+    let Some(gl) = Gl::headless() else { return };
+    let cfg = holo_glass_platform::render::RendererConfig { image_atlas: (64, 64), image_atlas_max_h: 64, glyph_atlas: (64, 64) };
+    let mut r = holo_glass_platform::render::Renderer::new(&gl, cfg);
+    r.glass_tier = holo_glass_platform::GlassTier::Fake;
+    let scr = (160i32, 160i32);
+    let mut b = Batch::new();
+    b.rect(Rect::new(0.0, 0.0, 80.0, 160.0), Rgba::hex(0xFF0000), 0.0);
+    b.rect(Rect::new(80.0, 0.0, 80.0, 160.0), Rgba::hex(0x0000FF), 0.0);
+    b.glass_frosted(
+        Rect::new(20.0, 50.0, 120.0, 60.0),
+        20.0,
+        holo_glass_draw::glass::tint(true),
+        true,
+        1.0,
+        holo_glass_draw::glass::Live::default(),
+        0.0,
+    );
+    r.begin_frame();
+    r.draw(&gl, &b, scr);
+    let px = gl.capture((scr.0 as u32, scr.1 as u32));
+    let at_xy = |x: usize, y: usize| {
+        let i = (y * scr.0 as usize + x) * 4;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    let left_body = at_xy(50, 80);
+    let right_body = at_xy(110, 80);
+    // Fake glass is translucent (~84% dark glass): red bleeds through on left, blue on right.
+    assert!(left_body[0] > right_body[0] + 15, "left should show red bleed: L={left_body:?} R={right_body:?}");
+    assert!(right_body[2] > left_body[2] + 15, "right should show blue bleed: L={left_body:?} R={right_body:?}");
+    // Top rim + specular sheen must be brighter than the bottom interior.
+    let top_rim = at_xy(80, 51);
+    let bot_mid = at_xy(80, 100);
+    assert!(top_rim[1] > bot_mid[1] + 5, "expected specular top rim + sheen: top={top_rim:?} bot={bot_mid:?}");
+}

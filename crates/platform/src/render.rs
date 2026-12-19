@@ -9,6 +9,7 @@ use holo_glass_draw::font::FontSet;
 
 use crate::fonts::{self, Weight};
 use crate::gpu::{self, Format, Gl};
+use crate::tier::GlassTier;
 use holo_glass_draw::slots::SlotPool;
 use holo_glass_draw::text::{layout_line, shorten_keeping_end};
 use holo_glass_draw::{Rect, Rgba};
@@ -244,6 +245,8 @@ pub struct Renderer {
     /// The press on a glass control, set by the drawing code each frame.
     pub press: GlassPress,
     press_rect: Option<[f32; 4]>,
+    /// Active glass quality tier (`Full`, `Lite`, or zero-pass `Fake`). Defaults to `Full`.
+    pub glass_tier: GlassTier,
 }
 
 /// A finger or mouse button held on a small piece of glass: the glass lights up under it (0..1)
@@ -326,6 +329,7 @@ impl Renderer {
             captured: false,
             press: GlassPress { scale: 1.0, ..GlassPress::default() },
             press_rect: None,
+            glass_tier: GlassTier::Full,
         }
     }
 
@@ -755,6 +759,10 @@ impl Renderer {
         self.draw_layer(gl, batch, screen, !self.captured);
         self.captured = true;
         batch.clear();
+        if self.glass_tier == GlassTier::Fake {
+            return;
+        }
+        gpu::set_glass_tier(gl, self.glass_tier);
         let moved: Vec<Rect> = regions.iter().map(|r| Rect::new(r.x + self.page_shift, r.y, r.w, r.h)).collect();
         self.pass.capture_backdrop(gl, screen, &moved, self.frost_radius);
     }
@@ -766,6 +774,10 @@ impl Renderer {
         self.draw_layer(gl, batch, screen, false);
         self.captured = true;
         batch.clear();
+        if self.glass_tier == GlassTier::Fake {
+            return;
+        }
+        gpu::set_glass_tier(gl, self.glass_tier);
         let moved: Vec<Rect> = regions.iter().map(|r| Rect::new(r.x + self.page_shift, r.y, r.w, r.h)).collect();
         self.pass.capture_backdrop(gl, screen, &moved, self.frost_radius);
     }
@@ -777,6 +789,7 @@ impl Renderer {
     /// shared capture for all the glass on screen), then the rest is drawn over. Nothing is
     /// captured when there is no glass, which is how glass off costs nothing.
     pub fn draw_layer(&mut self, gl: &Gl, batch: &Batch, screen: (i32, i32), clear: bool) {
+        gpu::set_glass_tier(gl, self.glass_tier);
         // Lenses and what goes over them are painted after the whole page, before its controls.
         let ordered = batch.in_draw_order();
         let items = ordered.as_deref().unwrap_or(batch.instances());
@@ -788,12 +801,23 @@ impl Renderer {
         }
         let patched = self.press_rect.and_then(|r| press_patch(items, r, &self.press));
         let items = patched.as_deref().unwrap_or(items);
+        if self.glass_tier == GlassTier::Fake {
+            let fake = rewrite_fake_glass(items);
+            let items = fake.as_deref().unwrap_or(items);
+            self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, items, screen, clear);
+            if !items.is_empty() && self.last_log.elapsed() >= Duration::from_secs(5) {
+                log::info!("draw calls: 1, instances: {} (glass=fast)", items.len());
+                self.last_log = Instant::now();
+            }
+            return;
+        }
         let promoted = if self.captured { None } else { promote_solid_glass(items, screen) };
         let items = promoted.as_deref().unwrap_or(items);
         let first = if self.captured { None } else { items.iter().position(needs_backdrop) };
         if first.is_none() {
             self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, items, screen, clear);
         } else {
+            let allow_overlay_recapture = self.glass_tier == GlassTier::Full;
             let flush = |pass: &mut gpu::UiPass, slice: &[holo_glass_draw::batch::Instance], drawn: &mut bool| {
                 let do_clear = clear && !*drawn;
                 if !slice.is_empty() || do_clear {
@@ -810,7 +834,7 @@ impl Renderer {
                 };
                 flush(&mut self.pass, &items[cur..cur + rel_k], &mut drawn_any);
                 cur += rel_k;
-                if is_overlay_lens(&items[cur]) {
+                if allow_overlay_recapture && is_overlay_lens(&items[cur]) {
                     let end = cur + 1;
                     let regions = glass_strips(&items[cur..end], screen);
                     self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
@@ -827,10 +851,14 @@ impl Renderer {
                 } else {
                     None
                 };
-                let next_ov = items[cur + 1..].iter().position(is_overlay_lens).map(|n| {
-                    let o = n + cur + 1;
-                    if o > cur + 1 && is_glow(&items[o - 1]) { o - 1 } else { o }
-                });
+                let next_ov = if allow_overlay_recapture {
+                    items[cur + 1..].iter().position(is_overlay_lens).map(|n| {
+                        let o = n + cur + 1;
+                        if o > cur + 1 && is_glow(&items[o - 1]) { o - 1 } else { o }
+                    })
+                } else {
+                    None
+                };
                 let end = match (next_g, next_ov) {
                     (Some(g), Some(o)) => g.min(o),
                     (a, b) => a.or(b).unwrap_or(items.len()),
@@ -941,6 +969,86 @@ fn is_opaque_flat_rect(i: &holo_glass_draw::batch::Instance) -> bool {
         && i.uv[0] <= 0.5
         && i.extra[3] <= 0.5
         && i.color[3] >= 0.999
+}
+
+/// Converts every backdrop-dependent glass/frost instance into a zero-pass translucent specular
+/// surface (`UiGlassFlat` with `extra.z = 2.0`, or analytical `fade_y` shape for header washes).
+/// Keeps the full Liquid Glass specular rim, light-theme return edge, vertical sheen, and press
+/// glow with zero offscreen captures and zero blurs.
+fn rewrite_fake_glass(items: &[holo_glass_draw::batch::Instance]) -> Option<Vec<holo_glass_draw::batch::Instance>> {
+    use holo_glass_draw::batch::{KIND_FROST, KIND_GLASS, KIND_SHAPE};
+    if !items.iter().any(needs_backdrop) {
+        return None;
+    }
+    let mut out = items.to_vec();
+    for it in &mut out {
+        if it.params[3] == KIND_FROST {
+            let wash = it.color[3];
+            let (pr, pg, pb) = if wash > 0.0001 {
+                (it.color[0] / wash, it.color[1] / wash, it.color[2] / wash)
+            } else {
+                (it.color[0], it.color[1], it.color[2])
+            };
+            if it.extra[1] > 0.0 {
+                let a = (wash * 0.86).clamp(0.45, 0.90);
+                it.color = [pr * a, pg * a, pb * a, a];
+                it.uv = [1.0, 1.0, 0.0, 0.0];
+                it.params = [0.0, 0.0, 0.0, KIND_SHAPE];
+                it.extra = [0.0; 4];
+            } else {
+                let a = wash.clamp(0.76, 0.92);
+                it.color = [pr * a, pg * a, pb * a, a];
+                it.uv = [0.0; 4];
+                it.params = [it.params[0], 0.0, 0.0, KIND_SHAPE];
+                it.extra = [0.0; 4];
+            }
+        } else if it.params[3] == KIND_GLASS && it.extra[2] < 0.5 {
+            let overlay = it.params[2] > 2.5;
+            let mark = it.params[2] > 1.5 && !overlay;
+            let lens = it.params[2] > 0.5;
+            let dark = it.uv[3] > 0.5;
+            let mat = it.uv[1].clamp(0.0, 1.0);
+            if overlay {
+                let vis = it.uv[2].clamp(0.0, 1.0);
+                let a = (0.24 * mat * vis).clamp(0.0, 0.34);
+                it.color[3] = a;
+                it.uv[2] = 0.0;
+                it.params[2] = 0.0;
+                it.extra[2] = 2.0;
+            } else if mark {
+                let shift = it.extra[0];
+                let rest_a = it.extra[1];
+                let vis = it.uv[2].clamp(0.0, 1.0);
+                it.color = [
+                    it.color[0] * (1.0 - shift),
+                    it.color[1] * (1.0 - shift),
+                    it.color[2] * (1.0 - shift),
+                    (rest_a * vis).clamp(0.0, 0.95),
+                ];
+                it.uv[1] = 1.0;
+                it.uv[2] = 0.0;
+                it.params[2] = 0.0;
+                it.extra[2] = 2.0;
+            } else if lens {
+                let min_a = if dark { 0.42 } else { 0.78 };
+                it.color[3] = (it.color[3].max(min_a) * mat).clamp(0.0, 0.96);
+                it.params[2] = 0.0;
+                it.extra[2] = 2.0;
+            } else {
+                let dens = it.extra[3].max(0.01);
+                let big = (it.rect[3] / dens) >= 48.0;
+                let (rgb, base_a) = if dark {
+                    ([0.11, 0.11, 0.125], if big { 0.88 } else { 0.90 })
+                } else {
+                    ([0.97, 0.97, 0.985], if big { 0.90 } else { 0.92 })
+                };
+                it.color = [rgb[0], rgb[1], rgb[2], (base_a * mat).clamp(0.0, 0.96)];
+                it.params[2] = 0.0;
+                it.extra[2] = 2.0;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// If a resting glass control (`!is_lens && !is_overlay_lens && extra.z < 0.5`) sits strictly

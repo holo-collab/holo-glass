@@ -12,3 +12,5 @@ pub use gpu::Gl;
 #[cfg(target_os = "android")]
 pub mod gl_surface;
 pub mod render;
+pub mod tier;
+pub use tier::{AutoTierGuard, GlassTier, classify_gpu};

@@ -3,6 +3,7 @@
 //! `gpu_gl.rs`. wgpu sends work to the chip in batches, so drawing is collected here in
 //! order and played back once a frame by [Gl::finish] (or [Gl::capture]).
 
+use crate::tier::GlassTier;
 use holo_glass_draw::Rect;
 use holo_glass_draw::batch::Instance;
 use std::cell::{Cell, RefCell};
@@ -47,6 +48,8 @@ enum Op {
     UiFrost { slot: usize, first: u32, count: u32 },
     /// Flat / solid-backed glass (`kind == 4`, `extra.z > 0.5`, non-lens): textureless bevel + rim + press.
     UiGlassFlat { first: u32, count: u32 },
+    /// Ultra-lite frosted glass (`GlassTier::Lite`): single blurred backdrop tap + specular rim + press, no HalfGrab.
+    UiGlassLite { slot: usize, first: u32, count: u32 },
     /// Real liquid glass (`kind == 4`): reads `frost.slots[slot].(out, grab_q or grab)`.
     Ui { slot: usize, first: u32, count: u32 },
     Page { bind: wgpu::BindGroup, index: u32 },
@@ -231,11 +234,14 @@ pub struct Gl {
     ui_shape_pipeline: wgpu::RenderPipeline,
     ui_frost_pipeline: wgpu::RenderPipeline,
     ui_glass_flat_pipeline: wgpu::RenderPipeline,
+    ui_glass_lite_pipeline: wgpu::RenderPipeline,
     ui_pipeline: wgpu::RenderPipeline,
     page_pipeline: wgpu::RenderPipeline,
     mip_pipeline: wgpu::RenderPipeline,
     hole_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
+    blur_lite_pipeline: wgpu::RenderPipeline,
+    glass_tier: Cell<GlassTier>,
     frost: RefCell<FrostTargets>,
     /// Ring-buffered blur quads so writing the next frame never collides with an in-flight GPU draw.
     blur_bufs: [wgpu::Buffer; RING_SLOTS],
@@ -515,6 +521,10 @@ fn ui_glass_flat_source() -> String {
     format!("{}{}", holo_glass_draw::glass::consts_wgsl(), UI_GLASS_FLAT_WGSL)
 }
 
+fn ui_glass_lite_source() -> String {
+    format!("{}{}", holo_glass_draw::glass::consts_wgsl(), UI_GLASS_LITE_WGSL)
+}
+
 /// Textureless flat / solid-backed glass (`kind == 4`, `extra.z > 0.5`, non-lens): zero texture
 /// bindings, guarded rim `pow()`, and minimal register footprint for full TBDR wave occupancy.
 const UI_GLASS_FLAT_WGSL: &str = r#"
@@ -608,12 +618,165 @@ fn fs(
         let glow = exp(-length(p + half_size - extra.xy) / ((G_PRESS_REACH + G_PRESS_REACH_THICK * thick) * dens));
         light = light + press * (G_PRESS_BASE + G_PRESS_GLOW * glow * G_K);
     }
+    // Fake zero-pass translucent specular glass (`extra.z > 1.5`): add a subtle top-to-bottom
+    // curved glass sheen while leaving solid-promoted Full glass (`extra.z == 1.0`) bit-exact.
+    let fake_glass = extra.z > 1.5;
+    if (fake_glass) {
+        let v_pos = clamp(0.5 - p.y / max(size.y, 1.0), 0.0, 1.0);
+        light = light + select(0.032, 0.068, dark) * v_pos * v_pos * mat;
+    }
     let a_out = color.a;
     if (a_out >= 0.999) {
         return vec4<f32>(clamp(color.rgb + vec3<f32>(light), vec3<f32>(0.0), vec3<f32>(1.0)) * (inside * body), inside * body);
     }
     let add = max(light, 0.0);
+    if (fake_glass) {
+        let rgb = clamp(color.rgb * a_out + vec3<f32>(light), vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(rgb, clamp(a_out + add, 0.0, 1.0)) * (inside * body);
+    }
     return vec4<f32>(clamp(color.rgb * a_out + vec3<f32>(add), vec3<f32>(0.0), vec3<f32>(1.0)), clamp(a_out + add, 0.0, 1.0)) * (inside * body);
+}
+"#;
+
+/// Ultra-lite frosted glass (`GlassTier::Lite`): reads a single 1/8-res blurred backdrop sample
+/// (no HalfGrab, no 8-tap Vogel disc, no refraction) and layers the exact Liquid Glass directional
+/// specular rim, light-theme return edge, and touch-press glow on top.
+const UI_GLASS_LITE_WGSL: &str = r#"
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32> };
+@group(0) @binding(0) var<uniform> screen: Screen;
+@group(1) @binding(0) var backdrop: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) p: vec2<f32>,
+    @location(1) scr_uv: vec2<f32>,
+    @location(2) @interpolate(flat) color: vec4<f32>,
+    @location(3) @interpolate(flat) params: vec4<f32>,
+    @location(4) @interpolate(flat) extra: vec4<f32>,
+    @location(5) @interpolate(flat) size: vec2<f32>,
+    @location(6) @interpolate(flat) live: vec4<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>,
+      @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
+    let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
+    let pos = rect.xy + c * rect.zw;
+    var o: VOut;
+    o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.p = c * rect.zw - rect.zw * 0.5;
+    o.scr_uv = pos / screen.size;
+    o.color = color;
+    o.params = params;
+    o.extra = extra;
+    o.size = rect.zw;
+    o.live = uvr;
+    return o;
+}
+
+fn sd_round_rect(p: vec2<f32>, half_size: vec2<f32>, r0: f32) -> f32 {
+    let r = min(r0, min(half_size.x, half_size.y));
+    let q = abs(p) - half_size + r;
+    if (q.x > 0.0 && q.y > 0.0) {
+        return length(q) - r;
+    }
+    return max(q.x, q.y) - r;
+}
+
+fn sd_round_rect_grad(p: vec2<f32>, half_size: vec2<f32>, rad: f32) -> vec2<f32> {
+    let q = abs(p) - half_size + rad;
+    let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    if (q.x > 0.0 && q.y > 0.0) {
+        return s * normalize(q + vec2<f32>(0.00001));
+    }
+    return select(vec2<f32>(0.0, s.y), vec2<f32>(s.x, 0.0), q.x > q.y);
+}
+
+fn sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let l = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+    return mix(vec3<f32>(l), c, s);
+}
+
+@fragment
+fn fs(
+    @location(0) p: vec2<f32>,
+    @location(1) scr_uv: vec2<f32>,
+    @location(2) @interpolate(flat) color: vec4<f32>,
+    @location(3) @interpolate(flat) params: vec4<f32>,
+    @location(4) @interpolate(flat) extra: vec4<f32>,
+    @location(5) @interpolate(flat) size: vec2<f32>,
+    @location(6) @interpolate(flat) live: vec4<f32>,
+) -> @location(0) vec4<f32> {
+    let body = select(1.0 - clamp(params.y, 0.0, 1.0), 1.0, params.z > 0.5);
+    let half_size = size * 0.5;
+    let dens = max(extra.w, 0.01);
+    let thick = live.x;
+    let mat = live.y;
+    let overlay = params.z > 2.5;
+    let mark = params.z > 1.5 && !overlay;
+    let press = select(select(live.z, 0.0, overlay), G_MARK_PRESS * mat, mark);
+    let dark = live.w > 0.5;
+    let rad = min(params.x, min(half_size.x, half_size.y));
+    let d = sd_round_rect(p, half_size, rad);
+    let inside = select(1.0 - smoothstep(-0.75, 0.75, d), clamp(0.5 - d, 0.0, 1.0), mark);
+    if (inside < 0.003) { return vec4<f32>(0.0); }
+    let h_dp = size.y / dens;
+    let big = clamp(h_dp / G_BIG_H, 0.0, 1.0);
+    let bigx = smoothstep(G_BIG_FROM, G_BIG_FULL, h_dp) * select(1.0, 0.0, params.z > 0.5);
+    let fx = max(bigx, select(max(-extra.z, 0.0), 0.0, params.z > 0.5));
+    let lens = params.z > 0.5;
+    let bevel = clamp(G_BEVEL_FRAC * min(size.x, size.y) / dens, G_BEVEL_MIN, G_BEVEL_MAX) * thick * dens;
+    let t = clamp(-d / bevel, 0.0, 1.0);
+    let rim_u = select(1.0 - clamp(-d / (G_RIM_REACH * dens), 0.0, 1.0), 1.0 - t, lens);
+    var g = textureSampleLevel(backdrop, samp, scr_uv, 0.0).rgb;
+    if (overlay) {
+        let m_amt = clamp(mat, 0.0, 1.0);
+        g = sat(g, 1.10);
+        g = mix(g, color.rgb, color.a * m_amt);
+        let n = sd_round_rect_grad(p, half_size, rad);
+        let lit = dot(n, normalize(vec2<f32>(G_LIGHT_X, G_LIGHT_Y)));
+        let outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
+        let spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0));
+        let rim_mul = select(0.72, 0.88, dark) * m_amt;
+        g = clamp(g + vec3<f32>(spec * rim_mul), vec3<f32>(0.0), vec3<f32>(1.0));
+        let vis = smoothstep(0.0, 0.12, m_amt) * live.z;
+        return vec4<f32>(g, 1.0) * (inside * vis * body);
+    }
+    let page_c = g;
+    g = sat(g, G_SAT);
+    let tint_k = mix(min(color.a * (1.0 + G_TINT_BIG * big), G_TINT_CAP), G_BIG_TINT, max(bigx, G_LIGHT_TINT_SHARE * fx));
+    if (mark) {
+        let rest_c = mix(page_c, color.rgb * (1.0 - extra.x), extra.y);
+        g = mix(rest_c, mix(g, color.rgb, tint_k), mat);
+    } else {
+        g = mix(g, color.rgb, tint_k * mat);
+    }
+    var light = 0.0;
+    if (rim_u > 0.0001 || (!dark && t < 1.0)) {
+        let n = sd_round_rect_grad(p, half_size, rad);
+        let lit = dot(n, normalize(vec2<f32>(G_LIGHT_X, G_LIGHT_Y)));
+        if (rim_u > 0.0001) {
+            let rim = pow(rim_u, G_RIM_POW) * select(G_RIM_REST, 1.0, lens);
+            let theme = select(G_RIM_LIGHT_THEME, 1.0, dark);
+            light = rim * (G_RIM_BASE + (G_RIM_NEAR + G_RIM_TOWARD * max(lit, 0.0) + G_RIM_AWAY * max(-lit, 0.0)) * G_K) * theme * mat;
+        }
+        if (!dark && t < 1.0) {
+            light = light - G_DARK_EDGE * pow(1.0 - t, G_DARK_EDGE_POW) * max(-lit, 0.0) * mat;
+        }
+    }
+    if (press > 0.0001) {
+        let touch = select(extra.xy, half_size, mark);
+        let glow = exp(-length(p + half_size - touch) / ((G_PRESS_REACH + G_PRESS_REACH_THICK * thick) * dens));
+        light = light + press * (G_PRESS_BASE + G_PRESS_GLOW * glow * G_K);
+    }
+    if (mark) {
+        let lens_amount = clamp(mat, 0.0, 1.0);
+        let lens_pm = vec4<f32>(clamp(g + vec3<f32>(light), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        let rest_pm = vec4<f32>(color.rgb * (1.0 - extra.x) * extra.y, extra.y);
+        return mix(rest_pm, lens_pm, lens_amount) * (inside * live.z * body);
+    }
+    return vec4<f32>(clamp(g + vec3<f32>(light), vec3<f32>(0.0), vec3<f32>(1.0)) * (inside * body), inside * body);
 }
 "#;
 
@@ -931,6 +1094,53 @@ fn fs(
 }
 "#;
 
+/// Ultra-lite 5-tap separable Gaussian blur used on 1/8-res targets in `GlassTier::Lite`.
+const BLUR_LITE_WGSL: &str = r#"
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32> };
+@group(0) @binding(0) var<uniform> screen: Screen;
+@group(1) @binding(0) var src: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) lo_hi: vec4<f32>,
+    @location(2) @interpolate(flat) step_uv: vec2<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1) step: vec4<f32>) -> VOut {
+    let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
+    let p = rect.xy + c * rect.zw;
+    let texel = 1.0 / step.zw;
+    let lo = rect.xy / screen.size + 0.5 * texel;
+    let hi = max(lo, (rect.xy + rect.zw) / screen.size - 0.5 * texel);
+    var o: VOut;
+    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.uv = p / screen.size;
+    o.lo_hi = vec4<f32>(lo, hi);
+    o.step_uv = step.xy * texel;
+    return o;
+}
+
+@fragment
+fn fs(
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) lo_hi: vec4<f32>,
+    @location(2) @interpolate(flat) step_uv: vec2<f32>,
+) -> @location(0) vec4<f32> {
+    let lo = lo_hi.xy;
+    let hi = lo_hi.zw;
+    let o1 = step_uv;
+    let o2 = step_uv * 2.0;
+    return textureSampleLevel(src, samp, clamp(uv, lo, hi), 0.0) * 0.2941
+        + (textureSampleLevel(src, samp, clamp(uv + o1, lo, hi), 0.0)
+         + textureSampleLevel(src, samp, clamp(uv - o1, lo, hi), 0.0)) * 0.2353
+        + (textureSampleLevel(src, samp, clamp(uv + o2, lo, hi), 0.0)
+         + textureSampleLevel(src, samp, clamp(uv - o2, lo, hi), 0.0)) * 0.1176;
+}
+"#;
+
 /// Each smaller copy of a page is the one before it, smoothed down to half size.
 const MIP_WGSL: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -1100,6 +1310,11 @@ impl Gl {
             &device, &ui_glass_flat_src, &[Some(&screen_layout)], &ui_attrs,
             std::mem::size_of::<Instance>() as u64, format, blend, true,
         );
+        let ui_glass_lite_src = ui_glass_lite_source();
+        let ui_glass_lite_pipeline = pipeline(
+            &device, &ui_glass_lite_src, &[Some(&screen_layout), Some(&page_layout)], &ui_attrs,
+            std::mem::size_of::<Instance>() as u64, format, blend, true,
+        );
         let ui_src = ui_source();
         let ui_pipeline = pipeline(
             &device, &ui_src, &[Some(&screen_layout), Some(&ui_glass_layout)], &ui_attrs,
@@ -1113,6 +1328,10 @@ impl Gl {
         let mip_pipeline = pipeline(&device, MIP_WGSL, &[Some(&page_layout)], &[], 0, wgpu::TextureFormat::Rgba8Unorm, None, false);
         let blur_pipeline = pipeline(
             &device, BLUR_WGSL, &[Some(&screen_layout), Some(&page_layout)], &vec4_attrs(2),
+            std::mem::size_of::<BlurInstance>() as u64, format, None, true,
+        );
+        let blur_lite_pipeline = pipeline(
+            &device, BLUR_LITE_WGSL, &[Some(&screen_layout), Some(&page_layout)], &vec4_attrs(2),
             std::mem::size_of::<BlurInstance>() as u64, format, None, true,
         );
         let clamp = wgpu::AddressMode::ClampToEdge;
@@ -1157,11 +1376,14 @@ impl Gl {
             ui_shape_pipeline,
             ui_frost_pipeline,
             ui_glass_flat_pipeline,
+            ui_glass_lite_pipeline,
             ui_pipeline,
             page_pipeline,
             mip_pipeline,
             hole_pipeline,
             blur_pipeline,
+            blur_lite_pipeline,
+            glass_tier: Cell::new(GlassTier::Full),
             frost: RefCell::new(frost),
             blur_bufs,
             smooth,
@@ -1195,6 +1417,15 @@ impl Gl {
     /// Linear-filtering sampler shared by page/video/HDR passes.
     pub fn smooth_sampler(&self) -> &wgpu::Sampler {
         &self.smooth
+    }
+
+    /// Active glass quality tier used by offscreen captures, blur passes, and reader mipmaps.
+    pub fn set_glass_tier(&self, tier: GlassTier) {
+        self.glass_tier.set(tier);
+    }
+
+    pub fn glass_tier(&self) -> GlassTier {
+        self.glass_tier.get()
     }
 
     /// Forget what was drawn last frame.
@@ -1348,6 +1579,18 @@ impl Gl {
                                     culled.push(Op::UiGlassFlat { first: start_i, count: n });
                                 }
                             }
+                            Op::UiGlassLite { slot: s, first, count } => {
+                                let start_i = all_ui.len() as u32;
+                                for inst in &frame.ui[*first as usize..(*first + *count) as usize] {
+                                    if inst_hits_any(inst, single) {
+                                        all_ui.push(*inst);
+                                    }
+                                }
+                                let n = all_ui.len() as u32 - start_i;
+                                if n > 0 {
+                                    culled.push(Op::UiGlassLite { slot: *s, first: start_i, count: n });
+                                }
+                            }
                             Op::Ui { slot: s, first, count } => {
                                 let start_i = all_ui.len() as u32;
                                 for inst in &frame.ui[*first as usize..(*first + *count) as usize] {
@@ -1461,6 +1704,16 @@ impl Gl {
                     }
                     pass.draw(0..4, *first..first + count);
                 }
+                (Op::UiGlassLite { slot, first, count }, Some(buf), _) => {
+                    let s = &frost.slots[(*slot).min(frost.slots.len() - 1)];
+                    pass.set_pipeline(&self.ui_glass_lite_pipeline);
+                    pass.set_bind_group(1, &s.frost_bind, &[]);
+                    if !ui_bound {
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        ui_bound = true;
+                    }
+                    pass.draw(0..4, *first..first + count);
+                }
                 (Op::Ui { slot, first, count }, Some(buf), _) => {
                     let s_idx = (*slot).min(frost.slots.len() - 1);
                     let s = &frost.slots[s_idx];
@@ -1545,9 +1798,10 @@ impl Gl {
         let base = (slot * 2 * MAX_REGIONS) as u32;
         let blur_buf = &self.blur_bufs[ring];
         let n = c.count as u32;
+        let blur_pipe = if self.glass_tier.get() == GlassTier::Lite { &self.blur_lite_pipeline } else { &self.blur_pipeline };
         for (view, bind, from, to) in [(&f.tmp, blur_src_bind, base, base + n), (&target_slot.out, &f.tmp_bind, base + MAX_REGIONS as u32, base + MAX_REGIONS as u32 + n)] {
             let mut pass = begin_pass(enc, view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
-            pass.set_pipeline(&self.blur_pipeline);
+            pass.set_pipeline(blur_pipe);
             pass.set_bind_group(0, &self.screen_bind, &[]);
             pass.set_bind_group(1, bind, &[]);
             pass.set_vertex_buffer(0, blur_buf.slice(..));
@@ -1814,7 +2068,13 @@ impl UiPass {
                 UiBucket::Shape => frame.ops.push(Op::UiShape { first, count }),
                 UiBucket::Frost => frame.ops.push(Op::UiFrost { slot: frost_slot, first, count }),
                 UiBucket::GlassFlat => frame.ops.push(Op::UiGlassFlat { first, count }),
-                UiBucket::Glass => frame.ops.push(Op::Ui { slot: frost_slot, first, count }),
+                UiBucket::Glass => {
+                    if gl.glass_tier.get() == GlassTier::Lite {
+                        frame.ops.push(Op::UiGlassLite { slot: frost_slot, first, count });
+                    } else {
+                        frame.ops.push(Op::Ui { slot: frost_slot, first, count });
+                    }
+                }
             }
             pos = end;
         }
@@ -1827,11 +2087,11 @@ impl UiPass {
     pub fn capture_backdrop(&mut self, gl: &Gl, screen: (i32, i32), regions: &[Rect], blur_px: f32) {
         let scr = (screen.0.max(1) as u32, screen.1.max(1) as u32);
         let (sw, sh) = (scr.0 as f32, scr.1 as f32);
-        // Scale offscreen grab/blur density with physical resolution so 3x phones and HiDPI
-        // screens keep >= 1 dp/texel sharp grabs and identical physical blur sigma without
-        // wasting 2.25x-4x fillrate and TBDR tile bandwidth on oversized offscreen targets.
+        let tier = gl.glass_tier.get();
         let min_dim = scr.0.min(scr.1);
-        let (grab_div, blur_div) = if min_dim >= 1400 {
+        let (grab_div, blur_div) = if tier == GlassTier::Lite {
+            (8u32, 8u32)
+        } else if min_dim >= 1400 {
             (4u32, 8u32)
         } else if min_dim >= 900 {
             (3u32, 6u32)
@@ -1846,8 +2106,12 @@ impl UiPass {
                 *f = frost_targets(&gl.device, &gl.page_layout, &gl.ui_glass_layout, &gl.smooth, gl.format, size, half);
             }
         }
-        // Two passes of nine taps: step scales with `blur_div` so the physical blur radius stays constant.
-        let step = (blur_px * (0.128 / blur_div as f32)).max(0.25);
+        // Two passes of separable blur: step scales with `blur_div` so the physical blur radius stays constant.
+        let step = if tier == GlassTier::Lite {
+            (blur_px * (0.128 / blur_div as f32) * 1.45).max(0.35)
+        } else {
+            (blur_px * (0.128 / blur_div as f32)).max(0.25)
+        };
         let pad = blur_px * 1.4;
         let mut cap = Capture { regions: [[0.0; 4]; MAX_REGIONS], count: 0, step };
         for r in regions.iter().take(MAX_REGIONS) {
@@ -1874,6 +2138,11 @@ impl UiPass {
     }
 }
 
+/// Sets the active glass rendering tier on this graphics device.
+pub fn set_glass_tier(gl: &Gl, tier: GlassTier) {
+    gl.set_glass_tier(tier);
+}
+
 /// Fills the whole screen with black: what was drawn before it this frame is gone.
 pub fn clear(gl: &Gl, _screen: (i32, i32)) {
     gl.begin_frame();
@@ -1893,7 +2162,10 @@ pub struct PageTile {
 
 /// Uploads `rows` rows of tightly packed RGBA, `w` wide, and makes its smaller copies.
 pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
-    let levels = 32 - w.max(rows).max(1).leading_zeros();
+    // Cap mipmap depth so uploading a new manga page does not submit 10+ tiny downscale passes
+    // (32x32 -> 1x1) on weak mobile GPUs; 4 levels covers down to 1/8 scale, 6 down to 1/32.
+    let max_levels = if gl.glass_tier.get() == GlassTier::Full { 6 } else { 4 };
+    let levels = (32 - w.max(rows).max(1).leading_zeros()).min(max_levels);
     let tex = gl.device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w, height: rows, depth_or_array_layers: 1 },
