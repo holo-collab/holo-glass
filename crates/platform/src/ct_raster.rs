@@ -32,6 +32,7 @@ struct CGRect {
 
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CT_FONT_ORIENTATION_DEFAULT: u32 = 0;
 const K_CG_IMAGE_ALPHA_NONE: u32 = 0;
 const WGHT_TAG: i32 = 0x7767_6874; // 'wght'
@@ -42,6 +43,11 @@ unsafe extern "C" {
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
 
+    fn CFStringCreateWithCString(
+        allocator: *const c_void,
+        c_str: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> *const c_void;
     fn CFDataCreateWithBytesNoCopy(
         allocator: *const c_void,
         bytes: *const u8,
@@ -74,6 +80,11 @@ unsafe extern "C" {
     ) -> *const c_void;
     fn CTFontCreateWithFontDescriptor(
         descriptor: *const c_void,
+        size: f64,
+        matrix: *const c_void,
+    ) -> *const c_void;
+    fn CTFontCreateWithName(
+        name: *const c_void,
         size: f64,
         matrix: *const c_void,
     ) -> *const c_void;
@@ -190,6 +201,77 @@ fn cached_descriptor(bytes: &'static [u8], face_index: u32, wght: f32) -> Option
     (!desc.is_null()).then_some(desc)
 }
 
+/// Reads the PostScript name (nameID 6) from an SFNT/TTC face and maps private Apple UI
+/// system font names (e.g. `.PingFangUITextSC-Default` in `PingFangUI.ttc`) to their public
+/// CoreText PostScript name (`PingFangSC-Regular`, etc.) so `CTFontCreateWithName` can load
+/// Apple's `hvgl`-only system fonts cleanly.
+fn public_postscript_name(bytes: &[u8], face_index: u32, wght: f32) -> Option<String> {
+    let off = if bytes.get(0..4) == Some(b"ttcf") {
+        let count = u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?);
+        let idx = face_index.min(count.saturating_sub(1)) as usize;
+        u32::from_be_bytes(bytes.get(12 + 4 * idx..16 + 4 * idx)?.try_into().ok()?) as usize
+    } else {
+        0
+    };
+    let num_tables = u16::from_be_bytes(bytes.get(off + 4..off + 6)?.try_into().ok()?) as usize;
+    let mut name_off = None;
+    for i in 0..num_tables {
+        let rec = off + 12 + i * 16;
+        if bytes.get(rec..rec + 4) == Some(b"name") {
+            name_off = Some(u32::from_be_bytes(bytes.get(rec + 8..rec + 12)?.try_into().ok()?) as usize);
+            break;
+        }
+    }
+    let noff = name_off?;
+    let count = u16::from_be_bytes(bytes.get(noff + 2..noff + 4)?.try_into().ok()?) as usize;
+    let str_off = u16::from_be_bytes(bytes.get(noff + 4..noff + 6)?.try_into().ok()?) as usize;
+    let mut ps: Option<String> = None;
+    for i in 0..count {
+        let rec = noff + 6 + i * 12;
+        let pid = u16::from_be_bytes(bytes.get(rec..rec + 2)?.try_into().ok()?);
+        let nid = u16::from_be_bytes(bytes.get(rec + 6..rec + 8)?.try_into().ok()?);
+        let len = u16::from_be_bytes(bytes.get(rec + 8..rec + 10)?.try_into().ok()?) as usize;
+        let soff = u16::from_be_bytes(bytes.get(rec + 10..rec + 12)?.try_into().ok()?) as usize;
+        if nid != 6 {
+            continue;
+        }
+        let raw = bytes.get(noff + str_off + soff..noff + str_off + soff + len)?;
+        if pid == 3 && len % 2 == 0 {
+            let u16s: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            if let Ok(s) = String::from_utf16(&u16s) {
+                ps = Some(s);
+                break;
+            }
+        } else if pid == 1 {
+            ps = Some(String::from_utf8_lossy(raw).into_owned());
+        }
+    }
+    let ps = ps?;
+    if ps.contains("PingFang") {
+        let region = if ps.contains("TC") {
+            "TC"
+        } else if ps.contains("HK") {
+            "HK"
+        } else if ps.contains("MO") {
+            "MO"
+        } else {
+            "SC"
+        };
+        let style = if wght <= 350.0 {
+            "Light"
+        } else if wght <= 450.0 {
+            "Regular"
+        } else if wght <= 600.0 {
+            "Medium"
+        } else {
+            "Semibold"
+        };
+        return Some(format!("PingFang{region}-{style}"));
+    }
+    let clean = ps.trim_start_matches('.');
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
 fn cached_ct_font(bytes: &'static [u8], face_index: u32, wght: f32, em_px: f32) -> Option<*const c_void> {
     static FONTS: OnceLock<Mutex<HashMap<(usize, u32, i32, u32), usize>>> = OnceLock::new();
     let size_key = (em_px * 2.0).round() as u32;
@@ -200,8 +282,23 @@ fn cached_ct_font(bytes: &'static [u8], face_index: u32, wght: f32, em_px: f32) 
             return (ptr_val != 0).then_some(ptr_val as *const c_void);
         }
     }
-    let desc = cached_descriptor(bytes, face_index, wght)?;
-    let ct_font = unsafe { CTFontCreateWithFontDescriptor(desc, em_px as f64, ptr::null()) };
+    let ct_font = if let Some(desc) = cached_descriptor(bytes, face_index, wght) {
+        unsafe { CTFontCreateWithFontDescriptor(desc, em_px as f64, ptr::null()) }
+    } else if let Some(name) = public_postscript_name(bytes, face_index, wght) {
+        let cstr = std::ffi::CString::new(name).ok()?;
+        unsafe {
+            let cf_name = CFStringCreateWithCString(ptr::null(), cstr.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+            if cf_name.is_null() {
+                ptr::null()
+            } else {
+                let f = CTFontCreateWithName(cf_name, em_px as f64, ptr::null());
+                CFRelease(cf_name);
+                f
+            }
+        }
+    } else {
+        ptr::null()
+    };
     let mut map = FONTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
     if let Some(&existing) = map.get(&key) {
         if !ct_font.is_null() {
@@ -281,18 +378,27 @@ mod tests {
 
     #[test]
     fn coretext_rasterises_pingfang_hvgl_and_kohinoor_shapes_hindi() {
-        // Test CoreText fallback on any Apple hvgl or system font (including PingFangUI.ttc on iOS/macOS).
-        let candidates = [
-            "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        ];
+        // Test CoreText fallback on any Apple hvgl or system font (including iOS PingFangUI.ttc via env).
+        let env_pf = std::env::var("HOLO_TEST_PINGFANG").ok();
+        let candidates: Vec<&str> = env_pf
+            .as_deref()
+            .into_iter()
+            .chain([
+                "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            ])
+            .collect();
         if let Some(path) = candidates.iter().find(|p| std::path::Path::new(p).exists()) {
             let bytes: &'static [u8] = Box::leak(std::fs::read(path).unwrap().into_boxed_slice());
             let f = ab_glyph::FontRef::try_from_slice_and_index(bytes, 0).unwrap();
             let gid = f.glyph_id('简');
             assert_ne!(gid.0, 0, "{path} should map 简");
-            let bmp = raster_glyph(bytes, 0, 400.0, gid.0, 32.0).expect("CoreText must rasterise 简");
+            let set = holo_glass_draw::font::FontSet::new_with_sources(
+                vec![holo_glass_draw::font::FontSource { font: f, bytes, index: 0, wght: 400.0 }],
+                Some(raster_glyph),
+            );
+            let bmp = set.raster('简', 32.0).expect("FontSet::raster must rasterise 简 via CoreText fallback");
             assert!(bmp.w > 8 && bmp.h > 8, "w={} h={}", bmp.w, bmp.h);
             assert!(bmp.coverage.iter().any(|&v| v > 180));
             assert!(bmp.top < 0.0, "top={} should sit above baseline", bmp.top);
