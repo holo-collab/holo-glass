@@ -67,11 +67,23 @@ struct FontSlot {
     bytes: Option<&'static [u8]>,
     index: u32,
     wght: f32,
+    /// Multiplies `px` (primary font's line-height scale) so this fallback font renders at the
+    /// exact same em-size as `fonts[0]` regardless of differences in `height_unscaled / upm`
+    /// (e.g. Roboto 1.172 vs NotoSansJP 1.448 vs PingFangUI 1.000 vs Kohinoor 1.500).
+    em_scale: f32,
     shaper: Option<rustybuzz::Face<'static>>,
+}
+
+fn font_em_ratio(f: &FontRef<'static>) -> f32 {
+    match f.units_per_em() {
+        Some(upm) if upm > 0.0 && f.height_unscaled() > 0.0 => f.height_unscaled() / upm,
+        _ => 1.0,
+    }
 }
 
 pub struct FontSet {
     fonts: Vec<FontSlot>,
+    primary_em_ratio: f32,
     fallback_raster: Option<FallbackRaster>,
     /// Character to its font, glyph and unscaled advance; `None` when no font has it.
     looked: RefCell<HashMap<char, Option<Looked>>>,
@@ -82,12 +94,18 @@ pub struct FontSet {
 impl FontSet {
     /// `fonts` in fallback order.
     pub fn new(fonts: Vec<FontRef<'static>>) -> FontSet {
+        let primary_em_ratio = fonts.first().map(font_em_ratio).unwrap_or(1.0);
         let slots = fonts
             .into_iter()
-            .map(|font| FontSlot { font, bytes: None, index: 0, wght: 400.0, shaper: None })
+            .enumerate()
+            .map(|(i, font)| {
+                let em_scale = if i == 0 { 1.0 } else { font_em_ratio(&font) / primary_em_ratio };
+                FontSlot { font, bytes: None, index: 0, wght: 400.0, em_scale, shaper: None }
+            })
             .collect();
         FontSet {
             fonts: slots,
+            primary_em_ratio,
             fallback_raster: None,
             looked: RefCell::new(HashMap::new()),
             ascii: RefCell::new([None; 128]),
@@ -97,9 +115,12 @@ impl FontSet {
     /// `sources` in fallback order, keeping backing slices for OpenType shaping and optional
     /// platform-native rasterisation of non-TrueType/CFF outline formats (`hvgl`).
     pub fn new_with_sources(sources: Vec<FontSource>, fallback_raster: Option<FallbackRaster>) -> FontSet {
+        let primary_em_ratio = sources.first().map(|s| font_em_ratio(&s.font)).unwrap_or(1.0);
         let slots = sources
             .into_iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(i, s)| {
+                let em_scale = if i == 0 { 1.0 } else { font_em_ratio(&s.font) / primary_em_ratio };
                 let mut shaper = rustybuzz::Face::from_slice(s.bytes, s.index);
                 if let Some(face) = shaper.as_mut() {
                     face.set_variations(&[rustybuzz::Variation {
@@ -107,11 +128,12 @@ impl FontSet {
                         value: s.wght,
                     }]);
                 }
-                FontSlot { font: s.font, bytes: Some(s.bytes), index: s.index, wght: s.wght, shaper }
+                FontSlot { font: s.font, bytes: Some(s.bytes), index: s.index, wght: s.wght, em_scale, shaper }
             })
             .collect();
         FontSet {
             fonts: slots,
+            primary_em_ratio,
             fallback_raster,
             looked: RefCell::new(HashMap::new()),
             ascii: RefCell::new([None; 128]),
@@ -166,7 +188,7 @@ impl FontSet {
             let id = f.glyph_id(c);
             (id.0 != 0).then(|| {
                 let h = f.height_unscaled();
-                let advance_per_px = if h > 0.0 { f.h_advance_unscaled(id) / h } else { 0.0 };
+                let advance_per_px = if h > 0.0 { (f.h_advance_unscaled(id) / h) * slot.em_scale } else { 0.0 };
                 Looked { font: i, id, advance_per_px }
             })
         })
@@ -319,7 +341,7 @@ impl FontSet {
             if h <= 0.0 {
                 continue;
             }
-            let scale = px / h;
+            let scale = (px * slot.em_scale) / h;
             if let Some(face) = slot.shaper.as_ref() {
                 let mut buf = rustybuzz::UnicodeBuffer::new();
                 buf.push_str(slice);
@@ -359,7 +381,8 @@ impl FontSet {
     pub fn raster_glyph(&self, font_idx: usize, glyph_id: u16, px: f32) -> Option<GlyphBitmap> {
         let slot = self.fonts.get(font_idx)?;
         let id = GlyphId(glyph_id);
-        if let Some(outlined) = slot.font.outline_glyph(id.with_scale_and_position(PxScale::from(px), point(0.0, 0.0))) {
+        let slot_px = px * slot.em_scale;
+        if let Some(outlined) = slot.font.outline_glyph(id.with_scale_and_position(PxScale::from(slot_px), point(0.0, 0.0))) {
             let b = outlined.px_bounds();
             let (w, h) = (b.width().ceil() as u32, b.height().ceil() as u32);
             if w == 0 || h == 0 {
@@ -375,12 +398,9 @@ impl FontSet {
         }
         // Fallback for Apple `hvgl`-only system fonts (e.g. iOS 18+ `PingFangUI.ttc`) where
         // `ab_glyph` parses `cmap` + `hmtx` cleanly but cannot decode the proprietary outlines.
+        // CoreText takes the exact optical em size (`px / primary_em_ratio`).
         let (raster_fn, bytes) = (self.fallback_raster?, slot.bytes?);
-        let h = slot.font.height_unscaled();
-        let em_px = match slot.font.units_per_em() {
-            Some(upm) if upm > 0.0 && h > 0.0 => px * upm / h,
-            _ => px,
-        };
+        let em_px = if self.primary_em_ratio > 0.0 { px / self.primary_em_ratio } else { px };
         raster_fn(bytes, slot.index, slot.wght, glyph_id, em_px)
     }
 }
