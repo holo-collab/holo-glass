@@ -2,7 +2,7 @@
 //! On a phone they are Android's; on a computer the usual font folders are searched
 //! for the same families (or Noto, Segoe UI and DejaVu in their place).
 
-use holo_glass_draw::font::FontSet;
+use holo_glass_draw::font::{FallbackRaster, FontSet, FontSource};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -28,6 +28,10 @@ const FALLBACK: &[(&str, u32)] = &[
 const FALLBACK: &[(&str, u32)] = &[
     ("NotoSansCJK-Regular.ttc", 0),
     ("NotoSansCJK-VF.ttc", 0),
+    ("NotoSansCJKsc-Regular.otf", 0),
+    ("NotoSansSC-Regular.ttf", 0),
+    ("NotoSansSC-Regular.otf", 0),
+    ("NotoSansSC[wght].ttf", 0),
     ("NotoSansCJKjp-Regular.otf", 0),
     // Noto Sans JP, a single file for Japanese: what the iPhone app packs beside its program.
     ("NotoSansJP-Regular.ttf", 0),
@@ -35,6 +39,7 @@ const FALLBACK: &[(&str, u32)] = &[
     // Devanagari (Hindi) on Linux, bundled, Windows, macOS and iOS.
     ("NotoSansDevanagari-Regular.ttf", 0),
     ("NotoSansDevanagari-VF.ttf", 0),
+    ("NotoSansDevanagari-Regular.otf", 0),
     ("Lohit-Devanagari.ttf", 0),
     ("Nirmala.ttf", 0),
     ("NirmalaS.ttf", 0),
@@ -43,6 +48,8 @@ const FALLBACK: &[(&str, u32)] = &[
     ("msgothic.ttc", 0),
     ("malgun.ttf", 0),
     ("msyh.ttc", 0),
+    ("wqy-zenhei.ttc", 0),
+    ("wqy-microhei.ttc", 0),
     ("DroidSansFallbackFull.ttf", 0),
     ("DroidSansFallback.ttf", 0),
     // Apple (macOS & iOS): Japanese, Korean, Chinese, Devanagari and catch-all.
@@ -50,11 +57,13 @@ const FALLBACK: &[(&str, u32)] = &[
     ("HiraginoKakuGothic.ttc", 0),
     ("AppleSDGothicNeo.ttc", 0),
     ("Hiragino Sans GB.ttc", 0),
+    ("STHeiti Light.ttc", 0),
     ("PingFang.ttc", 0),
     ("PingFangUI.ttc", 0),
     ("Kohinoor.ttc", 0),
     ("Devanagari Sangam MN.ttc", 0),
     ("DevanagariSangamMN.ttc", 0),
+    ("FreeSans.ttf", 0),
     ("Arial Unicode.ttf", 0),
 ];
 
@@ -95,7 +104,7 @@ pub fn load_weight(weight: Weight) -> FontSet {
 /// `wght` picks the weight inside fonts that hold them all in one file
 /// (Roboto from Android 12 on); single-weight files ignore it.
 fn load(files: &[(&str, u32)], what: &str, wght: f32) -> FontSet {
-    let mut fonts = Vec::new();
+    let mut sources = Vec::new();
     let mut names = Vec::new();
     for &(name, index) in files {
         let Some(bytes) = map(name) else { continue };
@@ -103,7 +112,7 @@ fn load(files: &[(&str, u32)], what: &str, wght: f32) -> FontSet {
             Ok(mut f) => {
                 use ab_glyph::VariableFont;
                 f.set_variation(b"wght", wght);
-                fonts.push(f);
+                sources.push(FontSource { font: f, bytes, index, wght });
                 names.push(name);
             }
             Err(e) => log::warn!("fonts: {name} unreadable: {e}"),
@@ -114,7 +123,11 @@ fn load(files: &[(&str, u32)], what: &str, wght: f32) -> FontSet {
     } else {
         log::info!("fonts ({what}): loaded {names:?}");
     }
-    FontSet::new(fonts)
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    let fallback: Option<FallbackRaster> = Some(crate::ct_raster::raster_glyph);
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    let fallback: Option<FallbackRaster> = None;
+    FontSet::new_with_sources(sources, fallback)
 }
 
 /// The folders fonts are looked for in, most specific first.

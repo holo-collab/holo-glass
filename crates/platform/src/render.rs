@@ -202,6 +202,12 @@ impl Atlas {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GlyphKey {
+    Char(char),
+    Id(usize, u16),
+}
+
 pub struct Renderer {
     pass: gpu::UiPass,
     icons: Atlas,
@@ -214,7 +220,7 @@ pub struct Renderer {
     icon_asked_last: (u32, u32),
     cfg: RendererConfig,
     glyphs: Atlas,
-    glyph_keys: HashMap<(char, u32, Weight), Option<GlyphSlot>>,
+    glyph_keys: HashMap<(GlyphKey, u32, Weight), Option<GlyphSlot>>,
     /// Cached R8 icon masks stored inside the glyph atlas (1 quad per icon instead of hundreds of scanline rects).
     mask_keys: HashMap<(u64, u32, u32), [f32; 4]>,
     /// The tallest the letter atlas may grow (the chip's limit, or `GLYPH_ATLAS_MAX_H`).
@@ -372,7 +378,7 @@ impl Renderer {
     fn evict_glyphs(&mut self, gl: &Gl) {
         let (w, h) = self.glyphs.packer.size();
         let room = (w as u64 * h as u64) / 2;
-        let mut all: Vec<((char, u32, Weight), Option<GlyphSlot>)> = self.glyph_keys.drain().collect();
+        let mut all: Vec<((GlyphKey, u32, Weight), Option<GlyphSlot>)> = self.glyph_keys.drain().collect();
         self.mask_keys.clear();
         all.sort_by_key(|(_, s)| std::cmp::Reverse(s.map_or(u64::MAX, |g| g.last)));
         self.glyphs.packer.reset();
@@ -391,7 +397,12 @@ impl Renderer {
                 continue;
             }
             let Some(fonts) = self.fonts[key.2 as usize].as_ref() else { continue };
-            let Some(g) = fonts.raster(key.0, old.px) else { continue };
+            let Some(g) = (match key.0 {
+                GlyphKey::Char(c) => fonts.raster(c, old.px),
+                GlyphKey::Id(fi, gid) => fonts.raster_glyph(fi, gid, old.px),
+            }) else {
+                continue;
+            };
             let Some(uv) = self.glyphs.put(gl, g.w, g.h, &g.coverage) else { continue };
             area += a;
             kept += 1;
@@ -578,14 +589,24 @@ impl Renderer {
     /// Width of one line of text, without drawing it.
     pub fn measure(&mut self, s: &str, em_px: f32, max_w: f32, weight: Weight) -> f32 {
         let fonts = self.font(weight);
-        layout_line(s, fonts.px_for_em(em_px), max_w, fonts).width
+        let px = fonts.px_for_em(em_px);
+        if FontSet::needs_shaping(s) {
+            fonts.shape_line(s, px, max_w).width
+        } else {
+            layout_line(s, px, max_w, fonts).width
+        }
     }
 
     /// `start` + `end` on one line no wider than `max_w`; if too long, `start` is cut
     /// with "…" and `end` kept whole.
     pub fn shorten_keeping_end(&mut self, start: &str, end: &str, em_px: f32, max_w: f32, weight: Weight) -> String {
         let fonts = self.font(weight);
-        shorten_keeping_end(start, end, fonts.px_for_em(em_px), max_w, fonts)
+        let px = fonts.px_for_em(em_px);
+        if FontSet::needs_shaping(start) || FontSet::needs_shaping(end) {
+            fonts.shorten_keeping_end_shaped(start, end, px, max_w)
+        } else {
+            shorten_keeping_end(start, end, px, max_w, fonts)
+        }
     }
 
     /// Width with `spacing_px` added after every glyph but the last.
@@ -625,8 +646,65 @@ impl Renderer {
         self.font(weight);
         let fonts = self.fonts[weight as usize].as_ref().expect("loaded above");
         let px = fonts.px_for_em(em_px);
-        let line = layout_line(s, px, max_w, fonts);
         let size_key = (px * 2.0).round() as u32;
+        if FontSet::needs_shaping(s) {
+            let line = fonts.shape_line(s, px, max_w);
+            let width = line.width;
+            TEXT_LOG.with(|l| {
+                if let Some(v) = l.borrow_mut().as_mut() {
+                    v.push(DrawnText {
+                        text: s.to_string(),
+                        x,
+                        baseline,
+                        em_px,
+                        width,
+                        max_w,
+                        truncated: line.truncated,
+                    });
+                }
+            });
+            if self.spent_glyphs >= self.glyph_budget
+                && line.glyphs.iter().any(|sg| !self.glyph_keys.contains_key(&(GlyphKey::Id(sg.font, sg.id), size_key, weight)))
+            {
+                self.redraw = true;
+                return width;
+            }
+            if self.evict_pending {
+                self.evict_glyphs(gl);
+            }
+            for sg in &line.glyphs {
+                let key = (GlyphKey::Id(sg.font, sg.id), size_key, weight);
+                let frame = self.frame;
+                let slot = match self.glyph_keys.get_mut(&key) {
+                    Some(slot) => {
+                        if let Some(g) = slot {
+                            g.last = frame;
+                        }
+                        *slot
+                    }
+                    None => {
+                        let t = Instant::now();
+                        let made = self.make_glyph(gl, GlyphKey::Id(sg.font, sg.id), px, weight);
+                        self.spent_glyphs += t.elapsed();
+                        match made {
+                            Some(slot) => {
+                                self.glyph_keys.insert(key, slot);
+                                slot
+                            }
+                            None => {
+                                self.redraw = true;
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some(g) = slot {
+                    batch.glyph(Rect::new(x + sg.x + g.left, baseline + sg.y + g.top, g.w, g.h), g.uv, color);
+                }
+            }
+            return width;
+        }
+        let line = layout_line(s, px, max_w, fonts);
         let width = line.width + spacing_px * line.glyphs.len().saturating_sub(1) as f32;
         TEXT_LOG.with(|l| {
             if let Some(v) = l.borrow_mut().as_mut() {
@@ -643,7 +721,7 @@ impl Renderer {
         });
         // Out of time this frame and this line needs new letters: next frame.
         if self.spent_glyphs >= self.glyph_budget
-            && line.glyphs.iter().any(|&(c, _)| !self.glyph_keys.contains_key(&(c, size_key, weight)))
+            && line.glyphs.iter().any(|&(c, _)| !self.glyph_keys.contains_key(&(GlyphKey::Char(c), size_key, weight)))
         {
             self.redraw = true;
             return width;
@@ -652,7 +730,7 @@ impl Renderer {
             self.evict_glyphs(gl);
         }
         for (n, &(c, gx)) in line.glyphs.iter().enumerate() {
-            let key = (c, size_key, weight);
+            let key = (GlyphKey::Char(c), size_key, weight);
             let frame = self.frame;
             let slot = match self.glyph_keys.get_mut(&key) {
                 Some(slot) => {
@@ -663,7 +741,7 @@ impl Renderer {
                 }
                 None => {
                     let t = Instant::now();
-                    let made = self.make_glyph(gl, c, px, weight);
+                    let made = self.make_glyph(gl, GlyphKey::Char(c), px, weight);
                     self.spent_glyphs += t.elapsed();
                     match made {
                         Some(slot) => {
@@ -688,9 +766,14 @@ impl Renderer {
     /// A letter's picture in the atlas. `Some(None)` is a letter with nothing to draw (a space, or
     /// one too big for the atlas); `None` is no room even at the tallest size (this frame only: the
     /// next frame's first letter makes room).
-    fn make_glyph(&mut self, gl: &Gl, c: char, px: f32, weight: Weight) -> Option<Option<GlyphSlot>> {
+    fn make_glyph(&mut self, gl: &Gl, gk: GlyphKey, px: f32, weight: Weight) -> Option<Option<GlyphSlot>> {
         let fonts = self.fonts[weight as usize].as_ref().expect("loaded above");
-        let Some(g) = fonts.raster(c, px) else { return Some(None) };
+        let Some(g) = (match gk {
+            GlyphKey::Char(c) => fonts.raster(c, px),
+            GlyphKey::Id(fi, gid) => fonts.raster_glyph(fi, gid, px),
+        }) else {
+            return Some(None);
+        };
         let (aw, _) = self.glyphs.packer.size();
         if g.w > aw || g.h > self.glyph_max_h {
             return Some(None);

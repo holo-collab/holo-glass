@@ -6,3 +6,4 @@ version.workspace = true
 [dependencies]
 ab_glyph = "0.2.32"
 bytemuck = { version = "1", features = ["derive"] }
+rustybuzz = "0.20"
