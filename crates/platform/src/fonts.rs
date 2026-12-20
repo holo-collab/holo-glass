@@ -41,6 +41,7 @@ const FALLBACK: &[(&str, u32)] = &[
     ("NotoSansDevanagari-VF.ttf", 0),
     ("NotoSansDevanagari-Regular.otf", 0),
     ("Lohit-Devanagari.ttf", 0),
+    ("Nirmala.ttc", 0),
     ("Nirmala.ttf", 0),
     ("NirmalaS.ttf", 0),
     ("mangal.ttf", 0),
