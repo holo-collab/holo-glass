@@ -162,8 +162,6 @@ fn font_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from("/System/Library/Fonts/Core"));
             dirs.push(PathBuf::from("/System/Library/Fonts/LanguageSupport"));
             dirs.push(PathBuf::from("/System/Library/Fonts/AppFonts"));
-            dirs.push(PathBuf::from("/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate"));
-            dirs.push(PathBuf::from("/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved"));
         } else {
             if let Some(h) = std::env::var_os("HOME") {
                 dirs.push(PathBuf::from(&h).join(".local/share/fonts"));
