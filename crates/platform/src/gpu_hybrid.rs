@@ -249,6 +249,42 @@ pub fn delete_tile(gl: &Gl, t: PageTile) {
     }
 }
 
+pub enum YuvTile {
+    Gl(gpu_gl::YuvTile),
+}
+
+pub fn yuv_tile(gl: &Gl, w: u32, h: u32, uv_w: u32, uv_h: u32, semiplanar: bool) -> Option<YuvTile> {
+    match gl {
+        Gl::Gl(g) => Some(YuvTile::Gl(gpu_gl::yuv_tile(g, w, h, uv_w, uv_h, semiplanar))),
+        Gl::Wgpu(_) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_yuv_frame(
+    gl: &Gl,
+    t: &mut YuvTile,
+    y_stride: u32,
+    uv_stride: u32,
+    color_space: u8,
+    full_range: bool,
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+) {
+    match (gl, t) {
+        (Gl::Gl(g), YuvTile::Gl(tile)) => gpu_gl::write_yuv_frame(g, tile, y_stride, uv_stride, color_space, full_range, y, u, v),
+        _ => panic!("mismatched Gl and YuvTile backend"),
+    }
+}
+
+pub fn delete_yuv_tile(gl: &Gl, t: YuvTile) {
+    match (gl, t) {
+        (Gl::Gl(g), YuvTile::Gl(tile)) => gpu_gl::delete_yuv_tile(g, tile),
+        _ => panic!("mismatched Gl and YuvTile backend"),
+    }
+}
+
 pub enum PageDraw {
     Wgpu(gpu_wgpu::PageDraw),
     Gl(gpu_gl::PageDraw),
@@ -285,6 +321,13 @@ impl PageDraw {
                 p.draw(g, screen, &unwrapped, alpha);
             }
             _ => panic!("mismatched PageDraw and Gl backend"),
+        }
+    }
+
+    pub fn draw_yuv(&mut self, gl: &Gl, screen: (u32, u32), tile: &YuvTile, rect: Rect, alpha: f32) {
+        match (self, gl, tile) {
+            (Self::Gl(p), Gl::Gl(g), YuvTile::Gl(t)) => p.draw_yuv(g, screen, t, rect, alpha),
+            _ => panic!("draw_yuv requires direct GLES3 backend"),
         }
     }
 }

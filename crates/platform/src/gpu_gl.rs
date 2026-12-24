@@ -1332,6 +1332,133 @@ pub fn max_texture_size(gl: &Gl) -> u32 {
 /// One stacked piece of a manga page, with smaller copies for drawing it shrunk.
 pub struct PageTile(glow::Texture);
 
+/// A planar YUV video frame stored on the GPU (`R8` luma + `RG8` NV12 or `R8`+`R8` I420 chroma)
+/// so YUV→RGB conversion and bilinear chroma upsampling run in a `mediump` GLES3 fragment shader
+/// instead of burning a full CPU core and uploading 2.67× more RGBA bytes per frame.
+pub struct YuvTile {
+    y_tex: glow::Texture,
+    u_tex: glow::Texture,
+    v_tex: Option<glow::Texture>,
+    pub w: u32,
+    pub h: u32,
+    pub uv_w: u32,
+    pub uv_h: u32,
+    pub semiplanar: bool,
+    pub color_space: u8,
+    pub full_range: bool,
+}
+
+/// Allocates GPU textures for an 8-bit YUV video frame (`NV12` when `semiplanar`, else `I420`).
+pub fn yuv_tile(gl: &Gl, w: u32, h: u32, uv_w: u32, uv_h: u32, semiplanar: bool) -> YuvTile {
+    let make = |fmt: u32, tw: u32, th: u32| unsafe {
+        let tex = gl.create_texture().expect("yuv tex");
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_storage_2d(glow::TEXTURE_2D, 1, fmt, tw.max(1) as i32, th.max(1) as i32);
+        tex
+    };
+    let y_tex = make(glow::R8, w, h);
+    let u_tex = make(if semiplanar { glow::RG8 } else { glow::R8 }, uv_w, uv_h);
+    let v_tex = (!semiplanar).then(|| make(glow::R8, uv_w, uv_h));
+    unsafe { gl.bind_texture(glow::TEXTURE_2D, None) };
+    YuvTile { y_tex, u_tex, v_tex, w, h, uv_w, uv_h, semiplanar, color_space: 0, full_range: false }
+}
+
+/// Uploads raw 8-bit Y/UV (NV12) or Y/U/V (I420) planes using `UNPACK_ROW_LENGTH` (zero CPU repack).
+#[allow(clippy::too_many_arguments)]
+pub fn write_yuv_frame(
+    gl: &Gl,
+    t: &mut YuvTile,
+    y_stride: u32,
+    uv_stride: u32,
+    color_space: u8,
+    full_range: bool,
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+) {
+    t.color_space = color_space;
+    t.full_range = full_range;
+    unsafe {
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, y_stride.max(t.w) as i32);
+        gl.bind_texture(glow::TEXTURE_2D, Some(t.y_tex));
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            0,
+            0,
+            t.w as i32,
+            t.h as i32,
+            glow::RED,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(y)),
+        );
+
+        // `uv_stride` is in pixel units: for `GL_RG8` each pixel is 2 bytes (1 UV pair),
+        // matching `uv_stride_px`; for `GL_R8` each pixel is 1 byte.
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, uv_stride.max(t.uv_w) as i32);
+        gl.bind_texture(glow::TEXTURE_2D, Some(t.u_tex));
+        let u_fmt = if t.semiplanar { glow::RG } else { glow::RED };
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            0,
+            0,
+            t.uv_w as i32,
+            t.uv_h as i32,
+            u_fmt,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(u)),
+        );
+        if let Some(vt) = t.v_tex {
+            gl.bind_texture(glow::TEXTURE_2D, Some(vt));
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                t.uv_w as i32,
+                t.uv_h as i32,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(v)),
+            );
+        }
+
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+    }
+}
+
+pub fn delete_yuv_tile(gl: &Gl, t: YuvTile) {
+    unsafe {
+        gl.delete_texture(t.y_tex);
+        gl.delete_texture(t.u_tex);
+        if let Some(vt) = t.v_tex {
+            gl.delete_texture(vt);
+        }
+    }
+}
+
+fn yuv_matrix_uniforms(color_space: u8, full_range: bool) -> ((f32, f32), (f32, f32, f32, f32)) {
+    let (cy, y_off) = if full_range { (1.0, 0.0) } else { (255.0 / 219.0, 16.0 / 255.0) };
+    let c = match (color_space, full_range) {
+        (1, true) => (1.4020, 0.3441, 0.7141, 1.7720),
+        (1, false) => (1.5960, 0.3918, 0.8130, 2.0172),
+        (2, true) => (1.4746, 0.1646, 0.5714, 1.8814),
+        (2, false) => (1.6787, 0.1873, 0.6504, 2.1418),
+        (_, true) => (1.5748, 0.1873, 0.4681, 1.8556),
+        (_, false) => (1.7927, 0.2132, 0.5329, 2.1124),
+    };
+    ((cy, y_off), c)
+}
+
 /// Uploads `rows` rows of tightly packed RGBA, `w` wide.
 pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
     unsafe {
@@ -1421,6 +1548,34 @@ void main() {
     o = vec4(c.rgb * a, a);
 }"#;
 
+const PAGE_YUV_FS: &str = r#"#version 300 es
+precision mediump float;
+in mediump vec2 v_uv;
+uniform mediump sampler2D u_tex_y;
+uniform mediump sampler2D u_tex_u;
+uniform mediump sampler2D u_tex_v;
+uniform mediump float u_semiplanar;
+uniform mediump vec2 u_y_scale_off;
+uniform mediump vec4 u_rgb_coeff;
+uniform mediump float u_alpha;
+out mediump vec4 o;
+void main() {
+    float y = (texture(u_tex_y, v_uv).r - u_y_scale_off.y) * u_y_scale_off.x;
+    vec2 uv;
+    if (u_semiplanar > 0.5) {
+        uv = texture(u_tex_u, v_uv).rg - 0.5;
+    } else {
+        uv = vec2(texture(u_tex_u, v_uv).r, texture(u_tex_v, v_uv).r) - 0.5;
+    }
+    vec3 rgb = vec3(
+        y + u_rgb_coeff.x * uv.y,
+        y - u_rgb_coeff.y * uv.x - u_rgb_coeff.z * uv.y,
+        y + u_rgb_coeff.w * uv.x
+    );
+    rgb = clamp(rgb, 0.0, 1.0);
+    o = vec4(rgb * u_alpha, u_alpha);
+}"#;
+
 /// Draws page pieces into rectangles.
 pub struct PageDraw {
     program: glow::Program,
@@ -1429,12 +1584,23 @@ pub struct PageDraw {
     u_screen: Option<glow::UniformLocation>,
     u_tex: Option<glow::UniformLocation>,
     u_alpha: Option<glow::UniformLocation>,
+    yuv_prog: glow::Program,
+    yuv_u_rect: Option<glow::UniformLocation>,
+    yuv_u_screen: Option<glow::UniformLocation>,
+    yuv_u_tex_y: Option<glow::UniformLocation>,
+    yuv_u_tex_u: Option<glow::UniformLocation>,
+    yuv_u_tex_v: Option<glow::UniformLocation>,
+    yuv_u_semiplanar: Option<glow::UniformLocation>,
+    yuv_u_y_scale_off: Option<glow::UniformLocation>,
+    yuv_u_rgb_coeff: Option<glow::UniformLocation>,
+    yuv_u_alpha: Option<glow::UniformLocation>,
 }
 
 impl PageDraw {
     pub fn new(gl: &Gl) -> PageDraw {
         unsafe {
             let program = compile_program(gl, PAGE_VS, PAGE_FS);
+            let yuv_prog = compile_program(gl, PAGE_VS, PAGE_YUV_FS);
             let vao = gl.create_vertex_array().expect("page vao");
             PageDraw {
                 u_rect: gl.get_uniform_location(program, "u_rect"),
@@ -1442,6 +1608,16 @@ impl PageDraw {
                 u_tex: gl.get_uniform_location(program, "u_tex"),
                 u_alpha: gl.get_uniform_location(program, "u_alpha"),
                 program,
+                yuv_u_rect: gl.get_uniform_location(yuv_prog, "u_rect"),
+                yuv_u_screen: gl.get_uniform_location(yuv_prog, "u_screen"),
+                yuv_u_tex_y: gl.get_uniform_location(yuv_prog, "u_tex_y"),
+                yuv_u_tex_u: gl.get_uniform_location(yuv_prog, "u_tex_u"),
+                yuv_u_tex_v: gl.get_uniform_location(yuv_prog, "u_tex_v"),
+                yuv_u_semiplanar: gl.get_uniform_location(yuv_prog, "u_semiplanar"),
+                yuv_u_y_scale_off: gl.get_uniform_location(yuv_prog, "u_y_scale_off"),
+                yuv_u_rgb_coeff: gl.get_uniform_location(yuv_prog, "u_rgb_coeff"),
+                yuv_u_alpha: gl.get_uniform_location(yuv_prog, "u_alpha"),
+                yuv_prog,
                 vao,
             }
         }
@@ -1462,6 +1638,40 @@ impl PageDraw {
                 gl.uniform_4_f32(self.u_rect.as_ref(), r.x, r.y, r.w, r.h);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+        }
+    }
+
+    /// Draws an 8-bit planar YUV (`NV12` / `I420`) video frame on the GPU with zero CPU conversion.
+    pub fn draw_yuv(&mut self, gl: &Gl, screen: (u32, u32), tile: &YuvTile, r: Rect, alpha: f32) {
+        let ((cy, y_off), (rv, gu, gv, bu)) = yuv_matrix_uniforms(tile.color_space, tile.full_range);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            gl.use_program(Some(self.yuv_prog));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tile.y_tex));
+            gl.uniform_1_i32(self.yuv_u_tex_y.as_ref(), 0);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tile.u_tex));
+            gl.uniform_1_i32(self.yuv_u_tex_u.as_ref(), 1);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tile.v_tex.unwrap_or(tile.u_tex)));
+            gl.uniform_1_i32(self.yuv_u_tex_v.as_ref(), 2);
+            gl.uniform_1_f32(self.yuv_u_semiplanar.as_ref(), if tile.semiplanar { 1.0 } else { 0.0 });
+            gl.uniform_2_f32(self.yuv_u_y_scale_off.as_ref(), cy, y_off);
+            gl.uniform_4_f32(self.yuv_u_rgb_coeff.as_ref(), rv, gu, gv, bu);
+            gl.uniform_2_f32(self.yuv_u_screen.as_ref(), screen.0 as f32, screen.1 as f32);
+            gl.uniform_4_f32(self.yuv_u_rect.as_ref(), r.x, r.y, r.w, r.h);
+            gl.uniform_1_f32(self.yuv_u_alpha.as_ref(), alpha.clamp(0.0, 1.0));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_vertex_array(None);
             gl.use_program(None);
