@@ -1580,6 +1580,15 @@ pub fn clear(gl: &Gl, screen: (i32, i32)) {
     }
 }
 
+/// Invalidates the default framebuffer's color attachment so TBDR GPUs (Adreno/Mali) skip
+/// loading the previous frame from RAM into GMEM when the frame will overwrite every pixel.
+pub fn discard_color(gl: &Gl, screen: (i32, i32)) {
+    unsafe {
+        gl.viewport(0, 0, screen.0, screen.1);
+        gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[glow::COLOR]);
+    }
+}
+
 /// The largest texture side the chip takes (at least 2048).
 pub fn max_texture_size(gl: &Gl) -> u32 {
     unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(2048) as u32 }

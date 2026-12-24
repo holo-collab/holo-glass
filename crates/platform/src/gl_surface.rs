@@ -136,6 +136,11 @@ impl GlSurface {
         (w, h)
     }
 
+    /// Sets EGL swap interval (`0` when externally paced by native `AChoreographer`).
+    pub fn set_swap_interval(&self, interval: i32) -> bool {
+        self.egl.swap_interval(self.display, interval).is_ok()
+    }
+
     pub fn swap(&self) -> Result<(), String> {
         let surface = self.surface.ok_or("no surface")?;
         self.egl.swap_buffers(self.display, surface).map_err(|e| format!("eglSwapBuffers: {e}"))

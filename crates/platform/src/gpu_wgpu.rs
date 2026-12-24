@@ -221,6 +221,8 @@ struct Frame {
     pages: Vec<PageInstance>,
     /// Current glyph atlas dimensions (in texels) so the vertex shader pre-normalizes glyph UVs.
     glyph_size: (u32, u32),
+    /// Optional explicit clear color for `LoadOp::Clear` (e.g. from `RetainedUi::draw_retained`).
+    clear_color: Option<wgpu::Color>,
     /// How many captures were queued this frame (a header wash and the glass over it take one
     /// each; no more are kept).
     captures: usize,
@@ -1487,7 +1489,7 @@ impl Gl {
 
         // Absorb an initial opaque full-screen solid background rect into LoadOp::Clear to avoid
         // a full-screen alpha-blended fill pass on every frame.
-        let mut clear_color = wgpu::Color::BLACK;
+        let mut clear_color = frame.clear_color.unwrap_or(wgpu::Color::BLACK);
         let mut skip_bg_inst: Option<u32> = None;
         if let Some(Op::UiFast { first, count, .. }) = frame.ops.first() {
             if *count > 0 {
@@ -2215,6 +2217,9 @@ impl UiPass {
             ]),
         );
         let mut frame = gl.frame.borrow_mut();
+        if let Some([cr, cg, cb, ca]) = clear_rgba {
+            frame.clear_color = Some(wgpu::Color { r: cr as f64, g: cg as f64, b: cb as f64, a: ca as f64 });
+        }
         frame.glyph_size = glyphs.size;
         if let Some(sc) = scissor {
             frame.ops.push(Op::Scissor(Some(sc)));
@@ -2376,6 +2381,11 @@ pub fn set_glass_tier(gl: &Gl, tier: GlassTier) {
 
 /// Fills the whole screen with black: what was drawn before it this frame is gone.
 pub fn clear(gl: &Gl, _screen: (i32, i32)) {
+    gl.begin_frame();
+}
+
+/// Discards previous color-buffer contents (on wgpu, `begin_frame` already uses `LoadOp::Clear`).
+pub fn discard_color(gl: &Gl, _screen: (i32, i32)) {
     gl.begin_frame();
 }
 

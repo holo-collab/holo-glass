@@ -237,6 +237,13 @@ pub fn clear(gl: &Gl, screen: (i32, i32)) {
     }
 }
 
+pub fn discard_color(gl: &Gl, screen: (i32, i32)) {
+    match gl {
+        Gl::Wgpu(g) => gpu_wgpu::discard_color(g, screen),
+        Gl::Gl(g) => gpu_gl::discard_color(g, screen),
+    }
+}
+
 pub fn max_texture_size(gl: &Gl) -> u32 {
     match gl {
         Gl::Wgpu(g) => gpu_wgpu::max_texture_size(g),
