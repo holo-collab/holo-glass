@@ -1,16 +1,61 @@
-//! The graphics calls the renderer and the page drawing need, on OpenGL ES 3 (the phone).
-//! `gpu_wgpu.rs` has the same functions on wgpu (Vulkan, DirectX 12, Metal) for desktop.
+//! Direct native OpenGL ES 3.0 backend with split `mediump` shaders, triple-buffered VBO ring,
+//! full-screen clear absorption, square-outline decomposition, and adaptive `GlassTier` blurs.
+//!
+//! Renders directly to window FBO 0 (zero offscreen swapchain, zero `glBlitFramebuffer` Y-flip,
+//! zero per-frame `eglMakeCurrent`) for ultra-low-power 120 Hz scrolling on legacy mobile GPUs
+//! such as Qualcomm Adreno 530.
+
+use std::cell::Cell;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use crate::tier::GlassTier;
 use glow::HasContext;
 use holo_glass_draw::Rect;
 use holo_glass_draw::batch::Instance;
 
-/// No-op on legacy GLES3 (all shipping platforms use wgpu; Renderer handles Fake tier directly).
-pub fn set_glass_tier(_gl: &Gl, _tier: GlassTier) {}
+const GL_RING: usize = 3;
 
-/// What the drawing code is handed to reach the graphics chip.
-pub type Gl = glow::Context;
+/// Handle to a native OpenGL ES 3.0 context plus its active glass rendering tier.
+pub struct Gl {
+    raw: Arc<glow::Context>,
+    glass_tier: Cell<GlassTier>,
+}
+
+impl Gl {
+    pub fn new(raw: Arc<glow::Context>) -> Self {
+        Self { raw, glass_tier: Cell::new(GlassTier::Full) }
+    }
+
+    pub fn raw(&self) -> &glow::Context {
+        &self.raw
+    }
+
+    pub fn set_glass_tier(&self, tier: GlassTier) {
+        self.glass_tier.set(tier);
+    }
+
+    pub fn glass_tier(&self) -> GlassTier {
+        self.glass_tier.get()
+    }
+
+    pub fn renderer_name(&self) -> String {
+        unsafe { self.get_parameter_string(glow::RENDERER) }
+    }
+}
+
+impl Deref for Gl {
+    type Target = glow::Context;
+
+    fn deref(&self) -> &Self::Target {
+        &self.raw
+    }
+}
+
+/// Sets the active glass rendering tier on this graphics device.
+pub fn set_glass_tier(gl: &Gl, tier: GlassTier) {
+    gl.set_glass_tier(tier);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
@@ -28,7 +73,10 @@ impl Format {
     }
 }
 
-pub struct Texture(glow::Texture);
+pub struct Texture {
+    tex: glow::Texture,
+    size: (u32, u32),
+}
 
 /// An empty texture, smoothed when scaled, edges clamped.
 pub fn texture(gl: &Gl, format: Format, (w, h): (u32, u32)) -> Texture {
@@ -45,22 +93,39 @@ pub fn texture(gl: &Gl, format: Format, (w, h): (u32, u32)) -> Texture {
             gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
         }
         gl.tex_image_2d(
-            glow::TEXTURE_2D, 0, internal as i32, w as i32, h as i32, 0, fmt,
-            glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None),
+            glow::TEXTURE_2D,
+            0,
+            internal as i32,
+            w as i32,
+            h as i32,
+            0,
+            fmt,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
         );
-        Texture(tex)
+        Texture { tex, size: (w, h) }
     }
 }
 
 /// Copies tightly packed pixels into a rectangle of the texture.
 #[allow(clippy::too_many_arguments)]
 pub fn write(gl: &Gl, t: &Texture, format: Format, x: u32, y: u32, w: u32, h: u32, pixels: &[u8]) {
+    if w == 0 || h == 0 {
+        return;
+    }
     unsafe {
-        gl.bind_texture(glow::TEXTURE_2D, Some(t.0));
+        gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         gl.tex_sub_image_2d(
-            glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32, h as i32, format.gl().1,
-            glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(pixels)),
+            glow::TEXTURE_2D,
+            0,
+            x as i32,
+            y as i32,
+            w as i32,
+            h as i32,
+            format.gl().1,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(pixels)),
         );
     }
 }
@@ -71,14 +136,17 @@ pub fn write(gl: &Gl, t: &Texture, format: Format, x: u32, y: u32, w: u32, h: u3
 pub fn grow(gl: &Gl, t: &mut Texture, format: Format, w: u32, old_h: u32, new_h: u32) -> Result<(), String> {
     unsafe {
         while gl.get_error() != glow::NO_ERROR {}
-        let old = t.0;
-        let new = texture(gl, format, (w, new_h)).0;
-        // Copy the old pixels across through a framebuffer that reads the old texture.
+        let old = t.tex;
+        let new = texture(gl, format, (w, new_h)).tex;
         let fbo = gl.create_framebuffer().expect("framebuffer");
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
         gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(old), 0);
         let status = gl.check_framebuffer_status(glow::READ_FRAMEBUFFER);
-        let mut failed = if status != glow::FRAMEBUFFER_COMPLETE { Some(format!("framebuffer status {status:#x}")) } else { None };
+        let mut failed = if status != glow::FRAMEBUFFER_COMPLETE {
+            Some(format!("framebuffer status {status:#x}"))
+        } else {
+            None
+        };
         if failed.is_none() {
             gl.bind_texture(glow::TEXTURE_2D, Some(new));
             gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w as i32, old_h as i32);
@@ -95,149 +163,543 @@ pub fn grow(gl: &Gl, t: &mut Texture, format: Format, w: u32, old_h: u32, new_h:
             return Err(why);
         }
         gl.delete_texture(old);
-        t.0 = new;
+        t.tex = new;
+        t.size = (w, new_h);
         Ok(())
     }
 }
 
-/// The phone's fragment shader: the drawing code with the glass table written in.
-fn fs_source() -> String {
-    FS.replacen("precision highp float;\n", &format!("precision highp float;\n{}", holo_glass_draw::glass::consts_glsl()), 1)
-}
-
-#[cfg(test)]
-mod glass_source_tests {
-    #[test]
-    fn the_phones_shader_takes_its_glass_numbers_from_the_shared_table() {
-        let src = super::fs_source();
-        assert!(src.contains(&holo_glass_draw::glass::consts_glsl()));
-        // No glass number is written into the shader by hand: it reads each constant by name.
-        for (name, _) in holo_glass_draw::glass::TABLE {
-            assert!(src.matches(name).count() >= 2, "{name} is declared but never used");
-        }
+/// Injects the shared glass constants table immediately after the precision header.
+fn with_glass_consts(src: &str) -> String {
+    let consts = holo_glass_draw::glass::consts_glsl();
+    if let Some(pos) = src.find("precision highp float;\n") {
+        let split = pos + "precision highp float;\n".len();
+        format!("{}{}{}", &src[..split], consts, &src[split..])
+    } else {
+        format!("{consts}{src}")
     }
 }
 
 /// The most strips one capture blurs.
 pub const MAX_REGIONS: usize = 4;
 
-const VS: &str = r#"#version 300 es
+// --- Specialized GLES 3.0 Shaders ---
+
+/// Ultra-lean 100% `mediump` path for flat rects, vertical fades, square images, and glyphs.
+/// Zero SDF math, zero `sqrt`, zero `textureSize()`, zero glass register footprint.
+const FAST_VS: &str = r#"#version 300 es
 layout(location = 0) in vec4 a_rect;
-layout(location = 1) in vec4 a_color;
+layout(location = 1) in mediump vec4 a_color;
+layout(location = 2) in vec4 a_uv;
+layout(location = 3) in mediump vec4 a_params;
+uniform vec2 u_screen;
+uniform vec2 u_inv_glyph;
+out mediump vec2 v_uv;
+flat out mediump vec4 v_color;
+flat out mediump float v_kind;
+void main() {
+    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    vec2 p = a_rect.xy + c * a_rect.zw;
+    vec2 uv = mix(a_uv.xy, a_uv.zw, c);
+    vec2 shape_uv = vec2(a_uv.x, a_uv.y < 0.0 ? (1.0 - c.y) : c.y);
+    float kind = a_params.w;
+    v_uv = kind > 1.5 ? (uv * u_inv_glyph) : (kind > 0.5 ? uv : shape_uv);
+    v_color = a_color;
+    v_kind = kind;
+    gl_Position = vec4(p.x / u_screen.x * 2.0 - 1.0, 1.0 - p.y / u_screen.y * 2.0, 0.0, 1.0);
+}"#;
+
+const FAST_FS: &str = r#"#version 300 es
+precision mediump float;
+in mediump vec2 v_uv;
+flat in mediump vec4 v_color;
+flat in mediump float v_kind;
+uniform mediump sampler2D u_icons;
+uniform mediump sampler2D u_glyphs;
+out mediump vec4 o;
+void main() {
+    if (v_kind > 1.5) {
+        o = v_color * texture(u_glyphs, v_uv).r;
+        return;
+    }
+    if (v_kind > 0.5) {
+        o = texture(u_icons, v_uv) * v_color.a;
+        return;
+    }
+    if (v_uv.x > 0.5) {
+        float t = v_uv.y;
+        o = v_color * (1.0 - t * t * (3.0 - 2.0 * t));
+        return;
+    }
+    o = v_color;
+}"#;
+
+/// Rounded cover images (`kind == 1`, `extra.x > 0`): `highp` local coords for crisp corners,
+/// corner-only `length(q)`, `mediump` sampler/UV/color/alpha.
+const ROUND_IMG_VS: &str = r#"#version 300 es
+layout(location = 0) in vec4 a_rect;
+layout(location = 1) in mediump vec4 a_color;
+layout(location = 2) in vec4 a_uv;
+layout(location = 4) in vec4 a_extra;
+uniform vec2 u_screen;
+out vec2 v_p;
+out mediump vec2 v_uv;
+flat out mediump vec2 v_rad_alpha;
+flat out vec2 v_inner;
+void main() {
+    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    vec2 p = a_rect.xy + c * a_rect.zw;
+    vec2 half_size = a_rect.zw * 0.5;
+    float r = min(a_extra.x, min(half_size.x, half_size.y));
+    v_p = c * a_rect.zw - half_size;
+    v_uv = mix(a_uv.xy, a_uv.zw, c);
+    v_rad_alpha = vec2(r, a_color.a);
+    v_inner = half_size - r;
+    gl_Position = vec4(p.x / u_screen.x * 2.0 - 1.0, 1.0 - p.y / u_screen.y * 2.0, 0.0, 1.0);
+}"#;
+
+const ROUND_IMG_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_p;
+in mediump vec2 v_uv;
+flat in mediump vec2 v_rad_alpha;
+flat in vec2 v_inner;
+uniform mediump sampler2D u_icons;
+out mediump vec4 o;
+void main() {
+    vec2 q = abs(v_p) - v_inner;
+    float d = (q.x > 0.0 && q.y > 0.0) ? (length(q) - v_rad_alpha.x) : (max(q.x, q.y) - v_rad_alpha.x);
+    mediump float mask = clamp(0.5 - d, 0.0, 1.0);
+    o = texture(u_icons, v_uv) * (v_rad_alpha.y * mask);
+}"#;
+
+/// Textureless rounded rects, stroked borders, and soft shadows (`highp` SDF, `mediump` color).
+const SHAPE_VS: &str = r#"#version 300 es
+layout(location = 0) in vec4 a_rect;
+layout(location = 1) in mediump vec4 a_color;
+layout(location = 3) in vec4 a_params;
+layout(location = 4) in vec4 a_extra;
+uniform vec2 u_screen;
+out vec2 v_p;
+flat out mediump vec4 v_color;
+flat out vec4 v_params;
+flat out vec2 v_extra_zw;
+flat out vec2 v_half_size;
+void main() {
+    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    vec2 p = a_rect.xy + c * a_rect.zw;
+    vec2 half_size = a_rect.zw * 0.5;
+    v_p = c * a_rect.zw - half_size;
+    v_color = a_color;
+    v_params = a_params;
+    v_extra_zw = a_extra.zw;
+    v_half_size = half_size;
+    gl_Position = vec4(p.x / u_screen.x * 2.0 - 1.0, 1.0 - p.y / u_screen.y * 2.0, 0.0, 1.0);
+}"#;
+
+const SHAPE_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_p;
+flat in mediump vec4 v_color;
+flat in vec4 v_params;
+flat in vec2 v_extra_zw;
+flat in vec2 v_half_size;
+out mediump vec4 o;
+float sd_round_rect(vec2 p, vec2 half_size, float r0) {
+    float r = min(r0, min(half_size.x, half_size.y));
+    vec2 q = abs(p) - half_size + r;
+    if (q.x > 0.0 && q.y > 0.0) {
+        return length(q) - r;
+    }
+    return max(q.x, q.y) - r;
+}
+void main() {
+    float rad = v_extra_zw.y > 0.5 ? (v_p.y > 0.0 ? v_extra_zw.x : v_params.x) : v_params.x;
+    float d = sd_round_rect(v_p, v_half_size, rad);
+    float soft = v_params.z;
+    mediump float a = soft > 0.0 ? (1.0 - smoothstep(-soft, 0.0, d)) : clamp(0.5 - d, 0.0, 1.0);
+    if (v_params.y > 0.0) {
+        a *= clamp(0.5 + d + v_params.y, 0.0, 1.0);
+    }
+    o = v_color * a;
+}"#;
+
+/// Frosted glass (`kind == 3`): single backdrop sample without liquid-glass register overhead.
+const FROST_VS: &str = r#"#version 300 es
+layout(location = 0) in vec4 a_rect;
+layout(location = 1) in mediump vec4 a_color;
+layout(location = 3) in vec4 a_params;
+layout(location = 4) in vec4 a_extra;
+uniform vec2 u_screen;
+out vec2 v_p;
+out mediump vec2 v_scr_uv;
+out mediump float v_local_y;
+flat out mediump vec4 v_color;
+flat out vec2 v_rad_fade;
+flat out vec2 v_half_size;
+void main() {
+    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    vec2 pos = a_rect.xy + c * a_rect.zw;
+    vec2 half_size = a_rect.zw * 0.5;
+    v_p = c * a_rect.zw - half_size;
+    v_scr_uv = vec2(pos.x / u_screen.x, 1.0 - pos.y / u_screen.y);
+    v_local_y = c.y;
+    v_color = a_color;
+    v_rad_fade = vec2(a_params.x, a_extra.y);
+    v_half_size = half_size;
+    gl_Position = vec4(pos.x / u_screen.x * 2.0 - 1.0, 1.0 - pos.y / u_screen.y * 2.0, 0.0, 1.0);
+}"#;
+
+const FROST_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_p;
+in mediump vec2 v_scr_uv;
+in mediump float v_local_y;
+flat in mediump vec4 v_color;
+flat in vec2 v_rad_fade;
+flat in vec2 v_half_size;
+uniform mediump sampler2D u_backdrop;
+out mediump vec4 o;
+float sd_round_rect(vec2 p, vec2 half_size, float r0) {
+    float r = min(r0, min(half_size.x, half_size.y));
+    vec2 q = abs(p) - half_size + r;
+    if (q.x > 0.0 && q.y > 0.0) {
+        return length(q) - r;
+    }
+    return max(q.x, q.y) - r;
+}
+void main() {
+    mediump float m = 1.0;
+    if (v_rad_fade.x > 0.0) {
+        m = clamp(0.5 - sd_round_rect(v_p, v_half_size, v_rad_fade.x), 0.0, 1.0);
+    }
+    mediump float wash = v_color.a;
+    mediump vec3 page = v_color.rgb / max(wash, 0.0001);
+    float fade = v_rad_fade.y;
+    bool modern = fade > 0.0 && wash > 0.01;
+    if (fade > 0.0) {
+        if (wash > 0.01) {
+            m *= G_FADE_STRENGTH * wash * (1.0 - smoothstep(fade, 1.0, v_local_y));
+        } else {
+            m *= clamp((1.0 - v_local_y) / (1.0 - fade), 0.0, 1.0);
+        }
+    }
+    mediump vec3 back = texture(u_backdrop, v_scr_uv).rgb;
+    if (modern) {
+        o = vec4(mix(back, page, G_FADE_PAGE_MIX), 1.0) * m;
+        return;
+    }
+    o = vec4(page * wash + back * (1.0 - wash), 1.0) * m;
+}"#;
+
+/// Shared vertex shader for glass programs (`GLASS_FLAT`, `GLASS_LITE`, `GLASS_FULL`).
+const GLASS_VS: &str = r#"#version 300 es
+layout(location = 0) in vec4 a_rect;
+layout(location = 1) in mediump vec4 a_color;
 layout(location = 2) in vec4 a_uv;
 layout(location = 3) in vec4 a_params;
 layout(location = 4) in vec4 a_extra;
 uniform vec2 u_screen;
-out vec2 v_local;
-out vec2 v_uv;
-flat out vec4 v_color;
+out vec2 v_p;
+out vec2 v_scr;
+flat out mediump vec4 v_color;
 flat out vec4 v_params;
 flat out vec4 v_extra;
 flat out vec2 v_size;
 flat out vec4 v_live;
 void main() {
     vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-    vec2 p = a_rect.xy + c * a_rect.zw;
-    v_local = c * a_rect.zw;
-    v_uv = mix(a_uv.xy, a_uv.zw, c);
+    vec2 pos = a_rect.xy + c * a_rect.zw;
+    v_p = c * a_rect.zw - a_rect.zw * 0.5;
+    v_scr = pos;
     v_color = a_color;
     v_params = a_params;
     v_extra = a_extra;
-    v_live = a_uv;
     v_size = a_rect.zw;
-    gl_Position = vec4(p.x / u_screen.x * 2.0 - 1.0, 1.0 - p.y / u_screen.y * 2.0, 0.0, 1.0);
+    v_live = a_uv;
+    gl_Position = vec4(pos.x / u_screen.x * 2.0 - 1.0, 1.0 - pos.y / u_screen.y * 2.0, 0.0, 1.0);
 }"#;
 
-const FS: &str = r#"#version 300 es
+/// Textureless flat / fake specular glass (`kind == 4`, `extra.z > 0.5`, non-lens).
+const GLASS_FLAT_FS: &str = r#"#version 300 es
 precision highp float;
-in vec2 v_local;
-in vec2 v_uv;
-flat in vec4 v_color;
+in vec2 v_p;
+flat in mediump vec4 v_color;
 flat in vec4 v_params;
 flat in vec4 v_extra;
 flat in vec2 v_size;
 flat in vec4 v_live;
-uniform sampler2D u_icons;
-uniform sampler2D u_glyphs;
-uniform sampler2D u_backdrop;
-uniform sampler2D u_grab;
-uniform vec2 u_screen;
-out vec4 o;
-
-// Signed distance to a rounded rectangle centred on 0 (negative inside), in px.
-float sd_round_rect(vec2 p, vec2 half_size, float r) {
-    r = min(r, min(half_size.x, half_size.y));
+out mediump vec4 o;
+float sd_round_rect(vec2 p, vec2 half_size, float r0) {
+    float r = min(r0, min(half_size.x, half_size.y));
     vec2 q = abs(p) - half_size + r;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    if (q.x > 0.0 && q.y > 0.0) {
+        return length(q) - r;
+    }
+    return max(q.x, q.y) - r;
 }
-
-// The same with its own radius on the top corners and on the bottom ones (y runs down).
-float sd_round_rect_tb(vec2 p, vec2 half_size, float top, float bottom) {
-    float r = min(p.y > 0.0 ? bottom : top, min(half_size.x, half_size.y));
-    vec2 q = abs(p) - half_size + r;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+vec2 sd_round_rect_grad(vec2 p, vec2 half_size, float rad) {
+    vec2 q = abs(p) - half_size + rad;
+    vec2 s = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    if (q.x > 0.0 && q.y > 0.0) {
+        return s * normalize(q + vec2(0.00001));
+    }
+    return q.x > q.y ? vec2(s.x, 0.0) : vec2(0.0, s.y);
 }
-
-vec3 sat(vec3 c, float s) {
-    float l = dot(c, vec3(0.299, 0.587, 0.114));
-    return mix(vec3(l), c, s);
-}
-
-// Real glass. v_params.x radius, v_color the tint (alpha its strength), v_uv's flat pair is not
-// used: the live values ride in the instance's uv (thickness, materialise, press, dark) which the
-// vertex stage interpolates to the same value across the quad. Its numbers are the table in
-// holo_glass_draw::glass; the mockup's shader is the reference.
-vec4 glass(vec2 p, vec2 half_size) {
+void main() {
+    float body = 1.0 - clamp(v_params.y, 0.0, 1.0);
+    vec2 half_size = v_size * 0.5;
+    float rad = min(v_params.x, min(half_size.x, half_size.y));
+    float d = sd_round_rect(v_p, half_size, rad);
+    float inside = 1.0 - smoothstep(-0.75, 0.75, d);
+    if (inside < 0.003) { o = vec4(0.0); return; }
     float dens = max(v_extra.w, 0.01);
     float thick = v_live.x;
     float mat_ = v_live.y;
-    // A tab mark (v_params.z of 2) is ONE shape from the flat capsule to the lens: its live
-    // materialise is how much lens it is (0 the capsule, 1 the lens), its press slot carries how
-    // strongly it is drawn at all, and the capsule's own look is in v_extra.xy (see below).
+    float press = v_live.z;
+    bool dark = v_live.w > 0.5;
+    float rim_u = 1.0 - clamp(-d / (G_RIM_REACH * dens), 0.0, 1.0);
+    float t = 1.0;
+    if (!dark) {
+        float bevel = clamp(G_BEVEL_FRAC * min(v_size.x, v_size.y) / dens, G_BEVEL_MIN, G_BEVEL_MAX) * thick * dens;
+        t = clamp(-d / bevel, 0.0, 1.0);
+    }
+    float light = 0.0;
+    if (rim_u > 0.0001 || (!dark && t < 1.0)) {
+        vec2 n = sd_round_rect_grad(v_p, half_size, rad);
+        float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
+        if (rim_u > 0.0001) {
+            float rim = pow(rim_u, G_RIM_POW) * G_RIM_REST;
+            float theme = dark ? 1.0 : G_RIM_LIGHT_THEME;
+            light = rim * (G_RIM_BASE + (G_RIM_NEAR + G_RIM_TOWARD * max(lit, 0.0) + G_RIM_AWAY * max(-lit, 0.0)) * G_K) * theme * mat_;
+        }
+        if (!dark && t < 1.0) {
+            light -= G_DARK_EDGE * pow(1.0 - t, G_DARK_EDGE_POW) * max(-lit, 0.0) * mat_;
+        }
+    }
+    if (press > 0.0001) {
+        float glow = exp(-length(v_p + half_size - v_extra.xy) / ((G_PRESS_REACH + G_PRESS_REACH_THICK * thick) * dens));
+        light += press * (G_PRESS_BASE + G_PRESS_GLOW * glow * G_K);
+    }
+    bool fake_glass = v_extra.z > 1.5;
+    if (fake_glass) {
+        float v_pos = clamp(0.5 - v_p.y / max(v_size.y, 1.0), 0.0, 1.0);
+        light += (dark ? 0.068 : 0.032) * v_pos * v_pos * mat_;
+    }
+    float a_out = v_color.a;
+    if (a_out >= 0.999) {
+        o = vec4(clamp(v_color.rgb + vec3(light), 0.0, 1.0) * (inside * body), inside * body);
+        return;
+    }
+    float add = max(light, 0.0);
+    if (fake_glass) {
+        vec3 rgb = clamp(v_color.rgb * a_out + vec3(light), 0.0, 1.0);
+        o = vec4(rgb, clamp(a_out + add, 0.0, 1.0)) * (inside * body);
+        return;
+    }
+    o = vec4(clamp(v_color.rgb * a_out + vec3(add), 0.0, 1.0), clamp(a_out + add, 0.0, 1.0)) * (inside * body);
+}"#;
+
+/// Ultra-lite frosted glass (`GlassTier::Lite`): 1-tap 1/8-res `u_backdrop`, analytical normal.
+const GLASS_LITE_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_p;
+in vec2 v_scr;
+flat in mediump vec4 v_color;
+flat in vec4 v_params;
+flat in vec4 v_extra;
+flat in vec2 v_size;
+flat in vec4 v_live;
+uniform vec2 u_inv_screen;
+uniform mediump sampler2D u_backdrop;
+out mediump vec4 o;
+float sd_round_rect(vec2 p, vec2 half_size, float r0) {
+    float r = min(r0, min(half_size.x, half_size.y));
+    vec2 q = abs(p) - half_size + r;
+    if (q.x > 0.0 && q.y > 0.0) {
+        return length(q) - r;
+    }
+    return max(q.x, q.y) - r;
+}
+vec2 sd_round_rect_grad(vec2 p, vec2 half_size, float rad) {
+    vec2 q = abs(p) - half_size + rad;
+    vec2 s = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    if (q.x > 0.0 && q.y > 0.0) {
+        return s * normalize(q + vec2(0.00001));
+    }
+    return q.x > q.y ? vec2(s.x, 0.0) : vec2(0.0, s.y);
+}
+mediump vec3 sat(mediump vec3 c, mediump float s) {
+    mediump float l = dot(c, vec3(0.299, 0.587, 0.114));
+    return mix(vec3(l), c, s);
+}
+void main() {
+    bool lens = v_params.z > 0.5;
+    float body = lens ? 1.0 : (1.0 - clamp(v_params.y, 0.0, 1.0));
+    vec2 half_size = v_size * 0.5;
+    float dens = max(v_extra.w, 0.01);
+    float thick = v_live.x;
+    float mat_ = v_live.y;
     bool overlay = v_params.z > 2.5;
     bool mark = v_params.z > 1.5 && !overlay;
     float press = mark ? G_MARK_PRESS * mat_ : (overlay ? 0.0 : v_live.z);
     bool dark = v_live.w > 0.5;
     float rad = min(v_params.x, min(half_size.x, half_size.y));
-    float d = sd_round_rect(p, half_size, rad);
-    // The capsule's edge is a plain shape's (one pixel), the glass's a little wider.
-    float inside = mark ? clamp(0.5 - d, 0.0, 1.0) : 1.0 - smoothstep(-0.75, 0.75, d);
-    if (inside < 0.003) return vec4(0.0);
-    vec2 n = normalize(vec2(
-        sd_round_rect(p + vec2(1.0, 0.0), half_size, rad) - sd_round_rect(p - vec2(1.0, 0.0), half_size, rad),
-        sd_round_rect(p + vec2(0.0, 1.0), half_size, rad) - sd_round_rect(p - vec2(0.0, 1.0), half_size, rad)) + vec2(0.00001));
+    float d = sd_round_rect(v_p, half_size, rad);
+    float inside = mark ? clamp(0.5 - d, 0.0, 1.0) : (1.0 - smoothstep(-0.75, 0.75, d));
+    if (inside < 0.003) { o = vec4(0.0); return; }
+    vec2 scr_uv = vec2(v_scr.x * u_inv_screen.x, 1.0 - v_scr.y * u_inv_screen.y);
+    mediump vec3 g = texture(u_backdrop, scr_uv).rgb;
+    if (overlay) {
+        float m_amt = clamp(mat_, 0.0, 1.0);
+        g = sat(g, 1.10);
+        g = mix(g, v_color.rgb, v_color.a * m_amt);
+        vec2 n = sd_round_rect_grad(v_p, half_size, rad);
+        float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
+        float outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
+        float spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0));
+        float rim_mul = (dark ? 0.88 : 0.72) * m_amt;
+        g = clamp(g + vec3(spec * rim_mul), 0.0, 1.0);
+        float vis = smoothstep(0.0, 0.12, m_amt) * v_live.z;
+        o = vec4(g, 1.0) * (inside * vis * body);
+        return;
+    }
     float h_dp = v_size.y / dens;
     float big = clamp(h_dp / G_BIG_H, 0.0, 1.0);
-    // Large glass (not a lens) is near-opaque: see G_BIG_FROM in the shared table.
-    float bigx = smoothstep(G_BIG_FROM, G_BIG_FULL, h_dp) * ((v_params.z > 0.5) ? 0.0 : 1.0);
-    // Light bars (the tab bar) ask for the wide frost too, as a negative v_extra.z (see `Batch::glass_frosted`).
-    float fx = max(bigx, (v_params.z > 0.5) ? 0.0 : max(-v_extra.z, 0.0));
+    float bigx = smoothstep(G_BIG_FROM, G_BIG_FULL, h_dp) * (lens ? 0.0 : 1.0);
+    float fx = max(bigx, lens ? 0.0 : max(-v_extra.z, 0.0));
     float bevel = clamp(G_BEVEL_FRAC * min(v_size.x, v_size.y) / dens, G_BEVEL_MIN, G_BEVEL_MAX) * thick * dens;
     float t = clamp(-d / bevel, 0.0, 1.0);
-    float hh = sqrt(2.0 * t - t * t);
-    float bend = (1.0 - hh) * (1.0 - hh);
+    float rim_u = lens ? (1.0 - t) : (1.0 - clamp(-d / (G_RIM_REACH * dens), 0.0, 1.0));
+    mediump vec3 page_c = g;
+    g = sat(g, G_SAT);
+    float tint_k = mix(min(v_color.a * (1.0 + G_TINT_BIG * big), G_TINT_CAP), G_BIG_TINT, max(bigx, G_LIGHT_TINT_SHARE * fx));
+    if (mark) {
+        mediump vec3 rest_c = mix(page_c, v_color.rgb * (1.0 - v_extra.x), v_extra.y);
+        g = mix(rest_c, mix(g, v_color.rgb, tint_k), mat_);
+    } else {
+        g = mix(g, v_color.rgb, tint_k * mat_);
+    }
+    float light = 0.0;
+    if (rim_u > 0.0001 || (!dark && t < 1.0)) {
+        vec2 n = sd_round_rect_grad(v_p, half_size, rad);
+        float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
+        if (rim_u > 0.0001) {
+            float rim = pow(rim_u, G_RIM_POW) * (lens ? 1.0 : G_RIM_REST);
+            float theme = dark ? 1.0 : G_RIM_LIGHT_THEME;
+            light = rim * (G_RIM_BASE + (G_RIM_NEAR + G_RIM_TOWARD * max(lit, 0.0) + G_RIM_AWAY * max(-lit, 0.0)) * G_K) * theme * mat_;
+        }
+        if (!dark && t < 1.0) {
+            light -= G_DARK_EDGE * pow(1.0 - t, G_DARK_EDGE_POW) * max(-lit, 0.0) * mat_;
+        }
+    }
+    if (press > 0.0001) {
+        vec2 touch = mark ? half_size : v_extra.xy;
+        float glow = exp(-length(v_p + half_size - touch) / ((G_PRESS_REACH + G_PRESS_REACH_THICK * thick) * dens));
+        light += press * (G_PRESS_BASE + G_PRESS_GLOW * glow * G_K);
+    }
+    if (mark) {
+        float lens_amount = clamp(mat_, 0.0, 1.0);
+        mediump vec4 lens_pm = vec4(clamp(g + vec3(light), 0.0, 1.0), 1.0);
+        mediump vec4 rest_pm = vec4(v_color.rgb * (1.0 - v_extra.x) * v_extra.y, v_extra.y);
+        o = mix(rest_pm, lens_pm, lens_amount) * (inside * v_live.z * body);
+        return;
+    }
+    o = vec4(clamp(g + vec3(light), 0.0, 1.0) * (inside * body), inside * body);
+}"#;
+
+/// Full Liquid Glass (`GlassTier::Full`): analytical normal, precomputed 8-tap Vogel disc,
+/// half-res `u_grab` + quarter-res `u_backdrop`, overlay droplet lens with dispersion.
+const GLASS_FULL_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_p;
+in vec2 v_scr;
+flat in mediump vec4 v_color;
+flat in vec4 v_params;
+flat in vec4 v_extra;
+flat in vec2 v_size;
+flat in vec4 v_live;
+uniform vec2 u_inv_screen;
+uniform mediump sampler2D u_backdrop;
+uniform mediump sampler2D u_grab;
+out mediump vec4 o;
+const vec2 VOGEL8[8] = vec2[8](
+    vec2( 0.0906,  0.2330),
+    vec2(-0.3885, -0.1912),
+    vec2( 0.5446, -0.1257),
+    vec2(-0.4272,  0.5050),
+    vec2( 0.0504, -0.7483),
+    vec2( 0.4408,  0.7023),
+    vec2(-0.8442, -0.3160),
+    vec2( 0.8920, -0.3765)
+);
+float sd_round_rect(vec2 p, vec2 half_size, float r0) {
+    float r = min(r0, min(half_size.x, half_size.y));
+    vec2 q = abs(p) - half_size + r;
+    if (q.x > 0.0 && q.y > 0.0) {
+        return length(q) - r;
+    }
+    return max(q.x, q.y) - r;
+}
+vec2 sd_round_rect_grad(vec2 p, vec2 half_size, float rad) {
+    vec2 q = abs(p) - half_size + rad;
+    vec2 s = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    if (q.x > 0.0 && q.y > 0.0) {
+        return s * normalize(q + vec2(0.00001));
+    }
+    return q.x > q.y ? vec2(s.x, 0.0) : vec2(0.0, s.y);
+}
+mediump vec3 sat(mediump vec3 c, mediump float s) {
+    mediump float l = dot(c, vec3(0.299, 0.587, 0.114));
+    return mix(vec3(l), c, s);
+}
+void main() {
+    bool lens = v_params.z > 0.5;
+    float body = lens ? 1.0 : (1.0 - clamp(v_params.y, 0.0, 1.0));
+    vec2 half_size = v_size * 0.5;
+    float dens = max(v_extra.w, 0.01);
+    float thick = v_live.x;
+    float mat_ = v_live.y;
+    bool overlay = v_params.z > 2.5;
+    bool mark = v_params.z > 1.5 && !overlay;
+    float press = mark ? G_MARK_PRESS * mat_ : (overlay ? 0.0 : v_live.z);
+    bool dark = v_live.w > 0.5;
+    float rad = min(v_params.x, min(half_size.x, half_size.y));
+    float d = sd_round_rect(v_p, half_size, rad);
+    float inside = mark ? clamp(0.5 - d, 0.0, 1.0) : (1.0 - smoothstep(-0.75, 0.75, d));
+    if (inside < 0.003) { o = vec4(0.0); return; }
+    float h_dp = v_size.y / dens;
+    float big = clamp(h_dp / G_BIG_H, 0.0, 1.0);
+    float bigx = smoothstep(G_BIG_FROM, G_BIG_FULL, h_dp) * (lens ? 0.0 : 1.0);
+    float fx = max(bigx, lens ? 0.0 : max(-v_extra.z, 0.0));
+    float bevel = clamp(G_BEVEL_FRAC * min(v_size.x, v_size.y) / dens, G_BEVEL_MIN, G_BEVEL_MAX) * thick * dens;
+    float t = clamp(-d / bevel, 0.0, 1.0);
+    float bend = 0.0;
+    if (t < 1.0) {
+        float hh = sqrt(2.0 * t - t * t);
+        bend = (1.0 - hh) * (1.0 - hh);
+    }
+    float rim_u = lens ? (1.0 - t) : (1.0 - clamp(-d / (G_RIM_REACH * dens), 0.0, 1.0));
+    float rim = rim_u > 0.0001 ? pow(rim_u, G_RIM_POW) * (lens ? 1.0 : G_RIM_REST) : 0.0;
+    vec2 n = (overlay || t < 1.0 || rim > 0.0001) ? sd_round_rect_grad(v_p, half_size, rad) : vec2(0.0, 1.0);
     if (overlay) {
-        // Lifted iOS Liquid Glass droplet: flat clear magnified center (~1.07x), optical bevel
-        // shoulder & RGB chromatic dispersion confined to the outer ~10.5 dp rim, and crisp Fresnel
-        // hairline catchlight without washing out icons underneath.
         float m_amt = clamp(mat_, 0.0, 1.0);
         float ov_bevel = min(10.5 * dens, min(half_size.x, half_size.y) * 0.45);
         float ov_t = clamp(-d / ov_bevel, 0.0, 1.0);
         float ov_hh = sqrt(2.0 * ov_t - ov_t * ov_t);
         float ov_bend = (1.0 - ov_hh) * (1.0 - ov_hh);
-        vec2 top_pos = vec2(gl_FragCoord.x, u_screen.y - gl_FragCoord.y);
-        vec2 mag = p * (0.072 * m_amt * (1.0 - 0.25 * ov_bend));
+        vec2 mag = v_p * (0.072 * m_amt * (1.0 - 0.25 * ov_bend));
         vec2 refr = n * (ov_bend * 10.5 * thick * m_amt * dens);
-        vec2 sample_top = top_pos - mag - refr;
-        vec2 at = vec2(sample_top.x, u_screen.y - sample_top.y) / u_screen;
-        vec2 disp = vec2(n.x, -n.y) * (ov_bend * 2.8 * thick * m_amt * dens) / u_screen;
-        vec3 sharp = vec3(
+        vec2 sample_top = v_scr - mag - refr;
+        vec2 at = vec2(sample_top.x * u_inv_screen.x, 1.0 - sample_top.y * u_inv_screen.y);
+        vec2 disp = vec2(n.x, -n.y) * (ov_bend * 2.8 * thick * m_amt * dens) * u_inv_screen;
+        mediump vec3 sharp = vec3(
             texture(u_grab, at + disp).r,
             texture(u_grab, at).g,
             texture(u_grab, at - disp).b
         );
-        vec3 soft = texture(u_backdrop, at).rgb;
-        vec3 og = mix(sharp, soft, 0.02 + 0.04 * ov_bend);
+        mediump vec3 soft = texture(u_backdrop, at).rgb;
+        mediump vec3 og = mix(sharp, soft, 0.02 + 0.04 * ov_bend);
         og = sat(og, 1.12);
         og = mix(og, v_color.rgb, v_color.a * m_amt);
         float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
@@ -248,146 +710,54 @@ vec4 glass(vec2 p, vec2 half_size) {
         float rim_mul = (dark ? 0.88 : 0.72) * m_amt;
         og = clamp(og + vec3(spec * rim_mul), 0.0, 1.0);
         float vis = smoothstep(0.0, 0.12, m_amt) * v_live.z;
-        return vec4(og, 1.0) * (inside * vis);
+        o = vec4(og, 1.0) * (inside * vis * body);
+        return;
     }
-    bool flat_ = v_extra.z > 0.5;
-    vec3 g = v_color.rgb;
-    float a_out = v_color.a;
-    if (!flat_) {
-        // The pictures are stored from the bottom row up: work top down, then flip.
-        vec2 top = vec2(gl_FragCoord.x, u_screen.y - gl_FragCoord.y) - n * bend * G_BEND * thick * mat_ * dens;
-        vec2 at = vec2(top.x, u_screen.y - top.y) / u_screen;
-        vec3 sharp = texture(u_grab, at).rgb;
-        vec3 soft = texture(u_backdrop, at).rgb;
-        if (fx > 0.003) {
-            // Large glass: the blurred page averaged again over a wide disc (inside the glass).
-            vec3 wide = soft;
-            float reach = G_BIG_FROST * dens;
-            for (int k = 0; k < 16; k++) {
-                float fk = float(k) + 0.5;
-                float an = fk * 2.39996;
-                vec2 q = clamp(p + vec2(cos(an), sin(an)) * reach * sqrt(fk / 16.0), -half_size, half_size) - p;
-                wide += texture(u_backdrop, vec2(top.x + q.x, u_screen.y - (top.y + q.y)) / u_screen).rgb;
-            }
-            soft = mix(soft, wide / 17.0, fx);
+    vec2 sample_top = v_scr - n * bend * G_BEND * thick * mat_ * dens;
+    vec2 at = vec2(sample_top.x * u_inv_screen.x, 1.0 - sample_top.y * u_inv_screen.y);
+    mediump vec3 soft = texture(u_backdrop, at).rgb;
+    if (fx > 0.003) {
+        mediump vec3 wide = soft;
+        float reach = G_BIG_FROST * dens;
+        for (int k = 0; k < 8; k++) {
+            vec2 q = clamp(v_p + VOGEL8[k] * reach, -half_size, half_size) - v_p;
+            wide += texture(u_backdrop, at + vec2(q.x, -q.y) * u_inv_screen).rgb;
         }
-        // A lens (v_params.z) keeps what is under it readable: its own, smaller share of blur (v_params.y).
-        g = mix(sharp, soft, mix((G_BLUR_MIX - G_BLUR_RIM * bend) * ((v_params.z > 0.5) ? v_params.y : 1.0), 1.0, fx));
-        vec3 page_c = g;
-        g = sat(g, G_SAT);
-        float tint_k = mix(min(v_color.a * (1.0 + G_TINT_BIG * big), G_TINT_CAP), G_BIG_TINT, max(bigx, G_LIGHT_TINT_SHARE * fx)) * (1.0 - G_TINT_RIM * bend);
-        if (mark) {
-            // A tab mark is its resting capsule (the page under it, tinted by the capsule's own
-            // colour at its own strength) where it is not a lens, and the lens as it becomes one:
-            // the tint, the bend and the light edge all come in with its lens amount.
-            vec3 rest_c = mix(page_c, v_color.rgb * (1.0 - v_extra.x), v_extra.y);
-            g = mix(rest_c, mix(g, v_color.rgb, tint_k), mat_);
-        } else {
-            g = mix(g, v_color.rgb, tint_k * mat_);
-        }
-        a_out = 1.0;
+        soft = mix(soft, wide * (1.0 / 9.0), fx);
     }
-    // Glass at rest is flat inside, as in Apple's kit: its edge light reaches only G_RIM_REACH
-    // in and is faint. A lens (lifted under a finger) keeps the wide light of its bevel.
-    float rest = pow(1.0 - clamp(-d / (G_RIM_REACH * dens), 0.0, 1.0), G_RIM_POW) * G_RIM_REST;
-    float rim = (v_params.z > 0.5) ? pow(1.0 - t, G_RIM_POW) : rest;
-    float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
-    float theme = dark ? 1.0 : G_RIM_LIGHT_THEME;
-    float light = rim * (G_RIM_BASE + (G_RIM_NEAR + G_RIM_TOWARD * max(lit, 0.0) + G_RIM_AWAY * max(-lit, 0.0)) * G_K) * theme * mat_;
-    if (!dark) {
-        light -= G_DARK_EDGE * pow(1.0 - t, G_DARK_EDGE_POW) * max(-lit, 0.0) * mat_;
-    }
-    vec2 touch = mark ? half_size : v_extra.xy;
-    float glow = exp(-length(p + half_size - touch) / ((G_PRESS_REACH + G_PRESS_REACH_THICK * thick) * dens));
-    light += press * (G_PRESS_BASE + G_PRESS_GLOW * glow * G_K);
+    float blur_share = mix((G_BLUR_MIX - G_BLUR_RIM * bend) * (lens ? v_params.y : 1.0), 1.0, fx);
+    mediump vec3 g = blur_share < 0.999 ? mix(texture(u_grab, at).rgb, soft, blur_share) : soft;
+    mediump vec3 page_c = g;
+    g = sat(g, G_SAT);
+    float tint_k = mix(min(v_color.a * (1.0 + G_TINT_BIG * big), G_TINT_CAP), G_BIG_TINT, max(bigx, G_LIGHT_TINT_SHARE * fx)) * (1.0 - G_TINT_RIM * bend);
     if (mark) {
-        // The capsule at rest: the tint, darkened by v_extra.x toward black, at v_extra.y of its
-        // strength. The lens: what is above. One continuous change between them, drawn at v_live.z.
-        float lens = clamp(mat_, 0.0, 1.0);
-        vec4 lens_pm = vec4(clamp(g + vec3(light), 0.0, 1.0), 1.0);
-        vec4 rest_pm = vec4(v_color.rgb * (1.0 - v_extra.x) * v_extra.y, v_extra.y);
-        return mix(rest_pm, lens_pm, lens) * (inside * v_live.z);
+        mediump vec3 rest_c = mix(page_c, v_color.rgb * (1.0 - v_extra.x), v_extra.y);
+        g = mix(rest_c, mix(g, v_color.rgb, tint_k), mat_);
+    } else {
+        g = mix(g, v_color.rgb, tint_k * mat_);
     }
-    if (flat_) {
-        bool fake_glass = v_extra.z > 1.5;
-        if (fake_glass) {
-            float v_pos = clamp(0.5 - p.y / max(v_size.y, 1.0), 0.0, 1.0);
-            light += (dark ? 0.068 : 0.032) * v_pos * v_pos * mat_;
+    float light = 0.0;
+    if (rim > 0.0001 || (!dark && t < 1.0)) {
+        float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
+        float theme = dark ? 1.0 : G_RIM_LIGHT_THEME;
+        light = rim * (G_RIM_BASE + (G_RIM_NEAR + G_RIM_TOWARD * max(lit, 0.0) + G_RIM_AWAY * max(-lit, 0.0)) * G_K) * theme * mat_;
+        if (!dark && t < 1.0) {
+            light -= G_DARK_EDGE * pow(1.0 - t, G_DARK_EDGE_POW) * max(-lit, 0.0) * mat_;
         }
-        // Premultiplied: the colour at its strength, the light added on top of it.
-        float add = max(light, 0.0);
-        if (fake_glass) {
-            vec3 rgb = clamp(g * a_out + vec3(light), 0.0, 1.0);
-            return vec4(rgb, clamp(a_out + add, 0.0, 1.0)) * inside;
-        }
-        return vec4(clamp(g * a_out + vec3(add), 0.0, 1.0), clamp(a_out + add, 0.0, 1.0)) * inside;
     }
-    return vec4(clamp(g + vec3(light), 0.0, 1.0) * inside, inside);
-}
-
-void main() {
-    vec2 half_size = v_size * 0.5;
-    vec2 p = v_local - half_size;
-    float kind = v_params.w;
-    if (kind > 3.5) {                                   // real glass
-        // A pane that is still forming holds back v_params.y of its body; a lens (v_params.z) never does.
-        float body = (v_params.z > 0.5) ? 1.0 : 1.0 - clamp(v_params.y, 0.0, 1.0);
-        o = glass(p, half_size) * body;
+    if (press > 0.0001) {
+        vec2 touch = mark ? half_size : v_extra.xy;
+        float glow = exp(-length(v_p + half_size - touch) / ((G_PRESS_REACH + G_PRESS_REACH_THICK * thick) * dens));
+        light += press * (G_PRESS_BASE + G_PRESS_GLOW * glow * G_K);
+    }
+    if (mark) {
+        float lens_amount = clamp(mat_, 0.0, 1.0);
+        mediump vec4 lens_pm = vec4(clamp(g + vec3(light), 0.0, 1.0), 1.0);
+        mediump vec4 rest_pm = vec4(v_color.rgb * (1.0 - v_extra.x) * v_extra.y, v_extra.y);
+        o = mix(rest_pm, lens_pm, lens_amount) * (inside * v_live.z * body);
         return;
     }
-    if (kind > 2.5) {                                   // frosted glass
-        float m = clamp(0.5 - sd_round_rect(p, half_size, v_params.x), 0.0, 1.0);
-        float wash = v_color.a;
-        vec3 page = v_color.rgb / max(v_color.a, 0.0001);
-        bool modern = v_extra.y > 0.0 && v_color.a > 0.01;
-        // A fading frost (v_extra.y is where it starts to fade). Modern's header fade is the
-        // mockup's: full strength to there, easing to nothing at the bottom edge, and at full
-        // strength G_FADE_STRENGTH of the page becomes the blurred page mixed toward the page
-        // colour, so covers stay visible but soft.
-        if (v_extra.y > 0.0) {
-            float t = v_local.y / v_size.y;
-            if (v_color.a > 0.01) {
-                m *= G_FADE_STRENGTH * v_color.a * (1.0 - smoothstep(v_extra.y, 1.0, t));
-            } else {
-                m *= clamp((1.0 - t) / (1.0 - v_extra.y), 0.0, 1.0);
-            }
-        }
-        // The blurred copy covers the screen at a quarter of its size, rows from the bottom.
-        vec4 back = texture(u_backdrop, gl_FragCoord.xy * 0.25 / vec2(textureSize(u_backdrop, 0)));
-        if (modern) {
-            o = vec4(mix(back.rgb, page, G_FADE_PAGE_MIX), 1.0) * m;
-            return;
-        }
-        o = vec4(page * wash + back.rgb * (1.0 - wash), 1.0) * m;
-        return;
-    }
-    if (kind > 1.5) {                                   // glyph
-        o = v_color * texture(u_glyphs, v_uv / vec2(textureSize(u_glyphs, 0))).r;
-        return;
-    }
-    if (kind > 0.5) {                                   // image
-        vec4 c = texture(u_icons, v_uv) * v_color.a;
-        if (v_extra.x > 0.0) {
-            c *= clamp(0.5 - sd_round_rect(p, half_size, v_extra.x), 0.0, 1.0);
-        }
-        o = c;
-        return;
-    }
-    if (v_params.x <= 0.0 && v_params.y <= 0.0 && v_params.z <= 0.0 && v_extra.w <= 0.5 && v_live.x > 0.5) {
-        float t = v_live.y < 0.0 ? 1.0 - v_local.y / max(v_size.y, 1.0) : v_local.y / max(v_size.y, 1.0);
-        o = v_color * (1.0 - t * t * (3.0 - 2.0 * t));
-        return;
-    }
-    float d = sd_round_rect(p, half_size, v_params.x);  // shape
-    if (v_extra.w > 0.5) {                              // own radii: top in params.x, bottom in extra.z
-        d = sd_round_rect_tb(p, half_size, v_params.x, v_extra.z);
-    }
-    float soft = v_params.z;
-    float a = soft > 0.0 ? 1.0 - smoothstep(-soft, 0.0, d) : clamp(0.5 - d, 0.0, 1.0);
-    if (v_params.y > 0.0) {
-        a *= clamp(0.5 + d + v_params.y, 0.0, 1.0);
-    }
-    o = v_color * a;
+    o = vec4(clamp(g + vec3(light), 0.0, 1.0) * (inside * body), inside * body);
 }"#;
 
 const BLUR_VS: &str = r#"#version 300 es
@@ -396,116 +766,268 @@ void main() {
     gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);
 }"#;
 
-/// One direction of the frosted glass blur: nine smooth taps, never reaching past the region.
-const BLUR_FS: &str = r#"#version 300 es
-precision highp float;
-uniform sampler2D u_src;
-uniform vec2 u_step;     // texels between taps, along one axis
-uniform vec4 u_region;   // x0, y0, x1, y1 in texels
-uniform vec2 u_target;   // size of the picture drawn to, in texels
-out vec4 o;
+/// 9-tap separable Gaussian blur for quarter-res `GlassTier::Full`.
+const BLUR_FULL_FS: &str = r#"#version 300 es
+precision mediump float;
+uniform mediump sampler2D u_src;
+uniform vec2 u_step;
+uniform vec4 u_region;
+uniform vec2 u_target;
+out mediump vec4 o;
 void main() {
-    // Texels of the picture drawn to. The one read from may be twice as fine: each tap then
-    // averages the four of its own that it covers.
     vec2 texel = 1.0 / u_target;
     vec2 lo = u_region.xy * texel + 0.5 * texel;
     vec2 hi = max(lo, u_region.zw * texel - 0.5 * texel);
     vec2 uv = gl_FragCoord.xy * texel;
-    float w[5] = float[5](0.2042, 0.1802, 0.1238, 0.0663, 0.0276);
-    vec4 sum = texture(u_src, clamp(uv, lo, hi)) * w[0];
-    for (int k = 1; k < 5; k++) {
-        vec2 off = u_step * texel * float(k);
-        sum += (texture(u_src, clamp(uv + off, lo, hi)) + texture(u_src, clamp(uv - off, lo, hi))) * w[k];
-    }
-    o = sum;
+    vec2 s1 = u_step * texel;
+    vec2 s2 = s1 * 2.0;
+    vec2 s3 = s1 * 3.0;
+    vec2 s4 = s1 * 4.0;
+    o = texture(u_src, clamp(uv, lo, hi)) * 0.2042
+      + (texture(u_src, clamp(uv + s1, lo, hi)) + texture(u_src, clamp(uv - s1, lo, hi))) * 0.1802
+      + (texture(u_src, clamp(uv + s2, lo, hi)) + texture(u_src, clamp(uv - s2, lo, hi))) * 0.1238
+      + (texture(u_src, clamp(uv + s3, lo, hi)) + texture(u_src, clamp(uv - s3, lo, hi))) * 0.0663
+      + (texture(u_src, clamp(uv + s4, lo, hi)) + texture(u_src, clamp(uv - s4, lo, hi))) * 0.0276;
 }"#;
 
-/// A quarter-size picture the frosted glass is made in, drawn to through its own framebuffer.
+/// 5-tap separable Gaussian blur for 1/8-res `GlassTier::Lite`.
+const BLUR_LITE_FS: &str = r#"#version 300 es
+precision mediump float;
+uniform mediump sampler2D u_src;
+uniform vec2 u_step;
+uniform vec4 u_region;
+uniform vec2 u_target;
+out mediump vec4 o;
+void main() {
+    vec2 texel = 1.0 / u_target;
+    vec2 lo = u_region.xy * texel + 0.5 * texel;
+    vec2 hi = max(lo, u_region.zw * texel - 0.5 * texel);
+    vec2 uv = gl_FragCoord.xy * texel;
+    vec2 s1 = u_step * texel;
+    vec2 s2 = s1 * 2.0;
+    o = texture(u_src, clamp(uv, lo, hi)) * 0.2941
+      + (texture(u_src, clamp(uv + s1, lo, hi)) + texture(u_src, clamp(uv - s1, lo, hi))) * 0.2353
+      + (texture(u_src, clamp(uv + s2, lo, hi)) + texture(u_src, clamp(uv - s2, lo, hi))) * 0.1176;
+}"#;
+
+#[cfg(test)]
+mod glass_source_tests {
+    #[test]
+    fn the_phones_shader_takes_its_glass_numbers_from_the_shared_table() {
+        let src = format!(
+            "{}{}",
+            super::with_glass_consts(super::GLASS_FULL_FS),
+            super::with_glass_consts(super::FROST_FS)
+        );
+        assert!(src.contains(&holo_glass_draw::glass::consts_glsl()));
+        for (name, _) in holo_glass_draw::glass::TABLE {
+            assert!(src.matches(name).count() >= 3, "{name} is declared but never used");
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiBucket {
+    Fast,
+    RoundImg,
+    Shape,
+    Frost,
+    GlassFlat,
+    GlassLite,
+    GlassFull,
+}
+
+#[inline]
+fn ui_bucket(inst: &Instance, tier: GlassTier) -> UiBucket {
+    let kind = inst.params[3];
+    if kind > 3.5 {
+        if inst.extra[2] > 0.5 && inst.params[2] <= 0.5 {
+            UiBucket::GlassFlat
+        } else if tier == GlassTier::Lite {
+            UiBucket::GlassLite
+        } else {
+            UiBucket::GlassFull
+        }
+    } else if kind > 2.5 {
+        UiBucket::Frost
+    } else if kind > 1.5 {
+        UiBucket::Fast
+    } else if kind > 0.5 {
+        if inst.extra[0] > 0.0 { UiBucket::RoundImg } else { UiBucket::Fast }
+    } else if inst.params[0] > 0.0 || inst.params[1] > 0.0 || inst.params[2] > 0.0 || inst.extra[3] > 0.5 {
+        UiBucket::Shape
+    } else {
+        UiBucket::Fast
+    }
+}
+
 struct Target {
     tex: glow::Texture,
     fbo: glow::Framebuffer,
 }
 
-/// The pictures the frosted glass is made in: a full-size sharp copy of the strips behind the
-/// glass, then a half-blurred and the blurred quarter-size one. Made once, replaced only when the screen changes size.
 struct Frost {
-    /// The quarter-size pictures' size; the sharp copy is full screen size.
+    tier: GlassTier,
     size: (i32, i32),
+    grab_size: (i32, i32),
     screen: (i32, i32),
-    grab: Target,
+    grab: Option<Target>,
     tmp: Target,
     out: Target,
 }
 
-/// Every shape, icon and letter in one instanced draw.
-pub struct UiPass {
+struct BlurProg {
     program: glow::Program,
-    vao: glow::VertexArray,
-    vbo: glow::Buffer,
-    u_screen: Option<glow::UniformLocation>,
-    blur: glow::Program,
     u_src: Option<glow::UniformLocation>,
     u_step: Option<glow::UniformLocation>,
     u_region: Option<glow::UniformLocation>,
     u_target: Option<glow::UniformLocation>,
+}
+
+/// Every shape, icon, letter, and glass surface rendered via specialized `mediump` GLES3 programs
+/// and a triple-buffered VBO ring.
+pub struct UiPass {
+    fast_prog: glow::Program,
+    fast_u_screen: Option<glow::UniformLocation>,
+    fast_u_inv_glyph: Option<glow::UniformLocation>,
+
+    round_img_prog: glow::Program,
+    round_img_u_screen: Option<glow::UniformLocation>,
+
+    shape_prog: glow::Program,
+    shape_u_screen: Option<glow::UniformLocation>,
+
+    frost_prog: glow::Program,
+    frost_u_screen: Option<glow::UniformLocation>,
+
+    glass_flat_prog: glow::Program,
+    glass_flat_u_screen: Option<glow::UniformLocation>,
+
+    glass_lite_prog: glow::Program,
+    glass_lite_u_screen: Option<glow::UniformLocation>,
+    glass_lite_u_inv_screen: Option<glow::UniformLocation>,
+
+    glass_full_prog: glow::Program,
+    glass_full_u_screen: Option<glow::UniformLocation>,
+    glass_full_u_inv_screen: Option<glow::UniformLocation>,
+
+    blur_full: BlurProg,
+    blur_lite: BlurProg,
     blur_vao: glow::VertexArray,
+
+    vaos: [glow::VertexArray; GL_RING],
+    vbos: [glow::Buffer; GL_RING],
+    vbo_caps: [usize; GL_RING],
+    vbo_bases: [usize; GL_RING],
+    ring: usize,
+
+    scratch: Vec<Instance>,
     frost: Option<Frost>,
 }
 
 impl UiPass {
     pub fn new(gl: &Gl) -> UiPass {
         unsafe {
-            let program = gl.create_program().expect("program");
-            let fs = fs_source();
-            for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, fs.as_str())] {
-                let sh = gl.create_shader(kind).expect("shader");
-                gl.shader_source(sh, src);
-                gl.compile_shader(sh);
-                if !gl.get_shader_compile_status(sh) {
-                    log::error!("shader: {}", gl.get_shader_info_log(sh));
-                }
-                gl.attach_shader(program, sh);
-            }
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                log::error!("link: {}", gl.get_program_info_log(program));
-            }
-            gl.use_program(Some(program));
-            gl.uniform_1_i32(gl.get_uniform_location(program, "u_icons").as_ref(), 0);
-            gl.uniform_1_i32(gl.get_uniform_location(program, "u_glyphs").as_ref(), 1);
-            gl.uniform_1_i32(gl.get_uniform_location(program, "u_backdrop").as_ref(), 2);
-            gl.uniform_1_i32(gl.get_uniform_location(program, "u_grab").as_ref(), 3);
+            let fast_prog = compile_program(gl, FAST_VS, FAST_FS);
+            gl.use_program(Some(fast_prog));
+            gl.uniform_1_i32(gl.get_uniform_location(fast_prog, "u_icons").as_ref(), 0);
+            gl.uniform_1_i32(gl.get_uniform_location(fast_prog, "u_glyphs").as_ref(), 1);
 
-            let vao = gl.create_vertex_array().expect("vao");
-            let vbo = gl.create_buffer().expect("vbo");
-            gl.bind_vertex_array(Some(vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            let round_img_prog = compile_program(gl, ROUND_IMG_VS, ROUND_IMG_FS);
+            gl.use_program(Some(round_img_prog));
+            gl.uniform_1_i32(gl.get_uniform_location(round_img_prog, "u_icons").as_ref(), 0);
+
+            let shape_prog = compile_program(gl, SHAPE_VS, SHAPE_FS);
+
+            let frost_fs = with_glass_consts(FROST_FS);
+            let frost_prog = compile_program(gl, FROST_VS, &frost_fs);
+            gl.use_program(Some(frost_prog));
+            gl.uniform_1_i32(gl.get_uniform_location(frost_prog, "u_backdrop").as_ref(), 2);
+
+            let glass_flat_fs = with_glass_consts(GLASS_FLAT_FS);
+            let glass_flat_prog = compile_program(gl, GLASS_VS, &glass_flat_fs);
+
+            let glass_lite_fs = with_glass_consts(GLASS_LITE_FS);
+            let glass_lite_prog = compile_program(gl, GLASS_VS, &glass_lite_fs);
+            gl.use_program(Some(glass_lite_prog));
+            gl.uniform_1_i32(gl.get_uniform_location(glass_lite_prog, "u_backdrop").as_ref(), 2);
+
+            let glass_full_fs = with_glass_consts(GLASS_FULL_FS);
+            let glass_full_prog = compile_program(gl, GLASS_VS, &glass_full_fs);
+            gl.use_program(Some(glass_full_prog));
+            gl.uniform_1_i32(gl.get_uniform_location(glass_full_prog, "u_backdrop").as_ref(), 2);
+            gl.uniform_1_i32(gl.get_uniform_location(glass_full_prog, "u_grab").as_ref(), 3);
+
+            let make_blur = |fs: &str| {
+                let program = compile_program(gl, BLUR_VS, fs);
+                gl.use_program(Some(program));
+                gl.uniform_1_i32(gl.get_uniform_location(program, "u_src").as_ref(), 0);
+                BlurProg {
+                    u_src: gl.get_uniform_location(program, "u_src"),
+                    u_step: gl.get_uniform_location(program, "u_step"),
+                    u_region: gl.get_uniform_location(program, "u_region"),
+                    u_target: gl.get_uniform_location(program, "u_target"),
+                    program,
+                }
+            };
+            let blur_full = make_blur(BLUR_FULL_FS);
+            let blur_lite = make_blur(BLUR_LITE_FS);
+            let blur_vao = gl.create_vertex_array().expect("blur vao");
+
             let stride = std::mem::size_of::<Instance>() as i32;
-            for loc in 0..5u32 {
-                gl.enable_vertex_attrib_array(loc);
-                gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, (loc * 16) as i32);
-                gl.vertex_attrib_divisor(loc, 1);
+            let mut vaos = Vec::with_capacity(GL_RING);
+            let mut vbos = Vec::with_capacity(GL_RING);
+            for _ in 0..GL_RING {
+                let vao = gl.create_vertex_array().expect("vao");
+                let vbo = gl.create_buffer().expect("vbo");
+                gl.bind_vertex_array(Some(vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+                for loc in 0..5u32 {
+                    gl.enable_vertex_attrib_array(loc);
+                    gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, (loc * 16) as i32);
+                    gl.vertex_attrib_divisor(loc, 1);
+                }
+                vaos.push(vao);
+                vbos.push(vbo);
             }
-            let blur = compile_program(gl, BLUR_VS, BLUR_FS);
+            let vaos: [glow::VertexArray; GL_RING] = vaos.try_into().expect("vaos");
+            let vbos: [glow::Buffer; GL_RING] = vbos.try_into().expect("vbos");
+
             UiPass {
-                u_screen: gl.get_uniform_location(program, "u_screen"),
-                u_src: gl.get_uniform_location(blur, "u_src"),
-                u_step: gl.get_uniform_location(blur, "u_step"),
-                u_region: gl.get_uniform_location(blur, "u_region"),
-                u_target: gl.get_uniform_location(blur, "u_target"),
-                blur_vao: gl.create_vertex_array().expect("blur vao"),
-                blur,
+                fast_u_screen: gl.get_uniform_location(fast_prog, "u_screen"),
+                fast_u_inv_glyph: gl.get_uniform_location(fast_prog, "u_inv_glyph"),
+                fast_prog,
+                round_img_u_screen: gl.get_uniform_location(round_img_prog, "u_screen"),
+                round_img_prog,
+                shape_u_screen: gl.get_uniform_location(shape_prog, "u_screen"),
+                shape_prog,
+                frost_u_screen: gl.get_uniform_location(frost_prog, "u_screen"),
+                frost_prog,
+                glass_flat_u_screen: gl.get_uniform_location(glass_flat_prog, "u_screen"),
+                glass_flat_prog,
+                glass_lite_u_screen: gl.get_uniform_location(glass_lite_prog, "u_screen"),
+                glass_lite_u_inv_screen: gl.get_uniform_location(glass_lite_prog, "u_inv_screen"),
+                glass_lite_prog,
+                glass_full_u_screen: gl.get_uniform_location(glass_full_prog, "u_screen"),
+                glass_full_u_inv_screen: gl.get_uniform_location(glass_full_prog, "u_inv_screen"),
+                glass_full_prog,
+                blur_full,
+                blur_lite,
+                blur_vao,
+                vaos,
+                vbos,
+                vbo_caps: [0; GL_RING],
+                vbo_bases: [0; GL_RING],
+                ring: 0,
+                scratch: Vec::with_capacity(512),
                 frost: None,
-                program,
-                vao,
-                vbo,
             }
         }
     }
 
     fn target(gl: &Gl, (w, h): (i32, i32)) -> Target {
         unsafe {
-            let tex = texture(gl, Format::Rgba8, (w as u32, h as u32)).0;
+            let tex = texture(gl, Format::Rgba8, (w as u32, h as u32)).tex;
             let fbo = gl.create_framebuffer().expect("frost framebuffer");
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
@@ -514,107 +1036,281 @@ impl UiPass {
         }
     }
 
-    /// Frosted glass: keeps a quarter-size blurred copy of what is on the screen so far, only
-    /// in the strips `regions` (screen pixels, top row first) cover, for `Batch::frost`
-    /// shapes drawn after this to show. `blur_px` is how far the blur reaches. The pictures
-    /// are made once and made again only when the screen size changes.
+    /// Adaptive backdrop capture:
+    /// - `GlassTier::Lite`: 1/8-res `out` + `tmp` (no `grab` FBO), 5-tap separable Gaussian.
+    /// - `GlassTier::Full`: 1/2-res `grab` + 1/4-res `tmp` + `out`, 9-tap separable Gaussian.
     pub fn capture_backdrop(&mut self, gl: &Gl, screen: (i32, i32), regions: &[Rect], blur_px: f32) {
+        let tier = gl.glass_tier();
+        if tier == GlassTier::Fake {
+            return;
+        }
         let (sw, sh) = (screen.0.max(1), screen.1.max(1));
-        let size = ((sw + 3) / 4, (sh + 3) / 4);
-        if self.frost.as_ref().is_none_or(|f| f.size != size || f.screen != (sw, sh)) {
+        let (blur_div, grab_div, need_grab) = if tier == GlassTier::Lite {
+            (8i32, 8i32, false)
+        } else {
+            (4i32, 2i32, true)
+        };
+        let size = ((sw + blur_div - 1) / blur_div, (sh + blur_div - 1) / blur_div);
+        let grab_size = ((sw + grab_div - 1) / grab_div, (sh + grab_div - 1) / grab_div);
+        if self.frost.as_ref().is_none_or(|f| f.tier != tier || f.size != size || f.screen != (sw, sh)) {
             if let Some(old) = self.frost.take() {
                 unsafe {
-                    for t in [old.grab, old.tmp, old.out] {
+                    if let Some(g) = old.grab {
+                        gl.delete_framebuffer(g.fbo);
+                        gl.delete_texture(g.tex);
+                    }
+                    for t in [old.tmp, old.out] {
                         gl.delete_framebuffer(t.fbo);
                         gl.delete_texture(t.tex);
                     }
                 }
             }
-            self.frost = Some(Frost { size, screen: (sw, sh), grab: Self::target(gl, (sw, sh)), tmp: Self::target(gl, size), out: Self::target(gl, size) });
+            self.frost = Some(Frost {
+                tier,
+                size,
+                grab_size,
+                screen: (sw, sh),
+                grab: need_grab.then(|| Self::target(gl, grab_size)),
+                tmp: Self::target(gl, size),
+                out: Self::target(gl, size),
+            });
         }
         let Some(f) = self.frost.as_ref() else { return };
-        // Two passes of nine taps: a tap every `step` texels of the quarter-size copy.
-        let step = (blur_px * 0.032).max(0.25);
+        let step = if tier == GlassTier::Lite {
+            (blur_px * (0.128 / blur_div as f32) * 1.45).max(0.35)
+        } else {
+            (blur_px * (0.128 / blur_div as f32)).max(0.25)
+        };
         let pad = blur_px * 1.4;
-        // In quarter-size texels, rows from the bottom (how the picture is stored); two
-        // strips at most.
         let mut texels = [[0i32; 4]; MAX_REGIONS];
         let mut n = 0;
+        let div_f = blur_div as f32;
         for r in regions.iter().take(MAX_REGIONS) {
             let (x0, x1) = ((r.x - pad).max(0.0), (r.x + r.w + pad).min(sw as f32));
             let (y0, y1) = ((sh as f32 - (r.y + r.h) - pad).max(0.0), (sh as f32 - r.y + pad).min(sh as f32));
-            let q = [(x0 / 4.0).floor() as i32, (y0 / 4.0).floor() as i32, ((x1 / 4.0).ceil() as i32).min(size.0), ((y1 / 4.0).ceil() as i32).min(size.1)];
+            let q = [
+                (x0 / div_f).floor() as i32,
+                (y0 / div_f).floor() as i32,
+                ((x1 / div_f).ceil() as i32).min(size.0),
+                ((y1 / div_f).ceil() as i32).min(size.1),
+            ];
             if q[2] > q[0] && q[3] > q[1] {
                 texels[n] = q;
                 n += 1;
             }
         }
         let texels = &texels[..n];
+        if texels.is_empty() {
+            return;
+        }
         unsafe {
             gl.disable(glow::BLEND);
             gl.disable(glow::SCISSOR_TEST);
-            // The strips of the screen, copied 1:1 into grab for crisp lens refraction.
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(f.grab.fbo));
+            let (blit_dst, dst_sz) = match f.grab.as_ref() {
+                Some(g) => (g, f.grab_size),
+                None => (&f.out, f.size),
+            };
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(blit_dst.fbo));
+            let sx = dst_sz.0 as f32 / sw as f32;
+            let sy = dst_sz.1 as f32 / sh as f32;
             for q in texels {
-                let (x0, y0) = ((q[0] * 4).min(sw), (q[1] * 4).min(sh));
-                let (x1, y1) = ((q[2] * 4).min(sw), (q[3] * 4).min(sh));
-                if x1 > x0 && y1 > y0 {
-                    gl.blit_framebuffer(x0, y0, x1, y1, x0, y0, x1, y1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                let (sx0, sy0) = ((q[0] * blur_div).clamp(0, sw), (q[1] * blur_div).clamp(0, sh));
+                let (sx1, sy1) = ((q[2] * blur_div).clamp(0, sw), (q[3] * blur_div).clamp(0, sh));
+                let (dx0, dy0) = ((sx0 as f32 * sx).floor() as i32, (sy0 as f32 * sy).floor() as i32);
+                let (dx1, dy1) = (((sx1 as f32 * sx).ceil() as i32).min(dst_sz.0), ((sy1 as f32 * sy).ceil() as i32).min(dst_sz.1));
+                if sx1 > sx0 && sy1 > sy0 && dx1 > dx0 && dy1 > dy0 {
+                    gl.blit_framebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, glow::COLOR_BUFFER_BIT, glow::LINEAR);
                 }
             }
-            // Blur across, then down, inside the same strips.
-            gl.use_program(Some(self.blur));
+            let bp = if tier == GlassTier::Lite { &self.blur_lite } else { &self.blur_full };
+            gl.use_program(Some(bp.program));
             gl.bind_vertex_array(Some(self.blur_vao));
-            gl.uniform_1_i32(self.u_src.as_ref(), 0);
-            gl.uniform_2_f32(self.u_target.as_ref(), size.0 as f32, size.1 as f32);
+            gl.uniform_1_i32(bp.u_src.as_ref(), 0);
+            gl.uniform_2_f32(bp.u_target.as_ref(), size.0 as f32, size.1 as f32);
             gl.active_texture(glow::TEXTURE0);
             gl.enable(glow::SCISSOR_TEST);
             gl.viewport(0, 0, size.0, size.1);
-            for (from, to, dx, dy) in [(&f.grab, &f.tmp, step, 0.0), (&f.tmp, &f.out, 0.0, step)] {
+            let first_src = f.grab.as_ref().unwrap_or(&f.out);
+            for (from, to, dx, dy) in [(first_src, &f.tmp, step, 0.0), (&f.tmp, &f.out, 0.0, step)] {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(to.fbo));
                 gl.bind_texture(glow::TEXTURE_2D, Some(from.tex));
-                gl.uniform_2_f32(self.u_step.as_ref(), dx, dy);
+                gl.uniform_2_f32(bp.u_step.as_ref(), dx, dy);
                 for q in texels {
                     gl.scissor(q[0], q[1], q[2] - q[0], q[3] - q[1]);
-                    gl.uniform_4_f32(self.u_region.as_ref(), q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32);
+                    gl.uniform_4_f32(bp.u_region.as_ref(), q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 }
             }
             gl.disable(glow::SCISSOR_TEST);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, sw, sh);
         }
     }
 
     /// `clear: false` draws over what's already there.
     pub fn draw(&mut self, gl: &Gl, icons: &Texture, glyphs: &Texture, items: &[Instance], screen: (i32, i32), clear: bool) {
+        let (sw, sh) = (screen.0.max(1), screen.1.max(1));
+        let swf = sw as f32;
+        let shf = sh as f32;
+        let mut draw_items = items;
+        let mut clear_rgba = [0.0f32, 0.0, 0.0, 0.0];
+        if clear {
+            // Absorb an initial opaque full-screen flat rect directly into glClearColor.
+            if let Some(first) = items.first() {
+                let [x, y, w, h] = first.rect;
+                let [r, g, b, a] = first.color;
+                if first.params[3] <= 0.5
+                    && first.params[0] <= 0.0
+                    && first.params[1] <= 0.0
+                    && first.params[2] <= 0.0
+                    && first.extra[3] <= 0.5
+                    && first.uv[0] <= 0.5
+                    && a >= 0.999
+                    && x <= 0.0
+                    && y <= 0.0
+                    && x + w >= swf
+                    && y + h >= shf
+                {
+                    clear_rgba = [r, g, b, 1.0];
+                    draw_items = &items[1..];
+                }
+            }
+        }
         unsafe {
-            gl.viewport(0, 0, screen.0, screen.1);
+            gl.viewport(0, 0, sw, sh);
             if clear {
-                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear_color(clear_rgba[0], clear_rgba[1], clear_rgba[2], clear_rgba[3]);
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
-            if items.is_empty() {
+            if draw_items.is_empty() {
                 return;
             }
-            gl.use_program(Some(self.program));
-            gl.uniform_2_f32(self.u_screen.as_ref(), screen.0 as f32, screen.1 as f32);
-            gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(items), glow::STREAM_DRAW);
+            // Expand square outlines into non-overlapping flat edge rects inside the scratch buffer.
+            self.scratch.clear();
+            self.scratch.reserve(draw_items.len());
+            for inst in draw_items {
+                if let Some((edges, n)) = crate::outline::expand_square_outline(inst) {
+                    self.scratch.extend_from_slice(&edges[..n]);
+                } else {
+                    self.scratch.push(*inst);
+                }
+            }
+            let upload = self.scratch.as_slice();
+            let bytes = bytemuck::cast_slice(upload);
+
+            let idx = self.ring;
+            self.ring = (idx + 1) % GL_RING;
+            let stride = std::mem::size_of::<Instance>() as i32;
+
+            gl.bind_vertex_array(Some(self.vaos[idx]));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbos[idx]));
+            if bytes.len() > self.vbo_caps[idx] {
+                let cap = bytes.len().next_power_of_two().max(16 * 1024);
+                gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STREAM_DRAW);
+                self.vbo_caps[idx] = cap;
+            }
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(icons.0));
+            gl.bind_texture(glow::TEXTURE_2D, Some(icons.tex));
             gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(glyphs.0));
+            gl.bind_texture(glow::TEXTURE_2D, Some(glyphs.tex));
             if let Some(f) = self.frost.as_ref() {
                 gl.active_texture(glow::TEXTURE2);
                 gl.bind_texture(glow::TEXTURE_2D, Some(f.out.tex));
-                gl.active_texture(glow::TEXTURE3);
-                gl.bind_texture(glow::TEXTURE_2D, Some(f.grab.tex));
+                if let Some(g) = f.grab.as_ref() {
+                    gl.active_texture(glow::TEXTURE3);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
+                }
             }
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-            gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, items.len() as i32);
+
+            let inv_glyph = (1.0 / glyphs.size.0.max(1) as f32, 1.0 / glyphs.size.1.max(1) as f32);
+            let inv_scr = (1.0 / swf, 1.0 / shf);
+            let tier = gl.glass_tier();
+            let mut fast_set = false;
+            let mut round_img_set = false;
+            let mut shape_set = false;
+            let mut frost_set = false;
+            let mut glass_flat_set = false;
+            let mut glass_lite_set = false;
+            let mut glass_full_set = false;
+
+            let mut pos = 0usize;
+            while pos < upload.len() {
+                let bucket = ui_bucket(&upload[pos], tier);
+                let mut end = pos + 1;
+                while end < upload.len() && ui_bucket(&upload[end], tier) == bucket {
+                    end += 1;
+                }
+                let count = (end - pos) as i32;
+                // GLES 3.0 has no glDrawArraysInstancedBaseInstance: shift attrib offsets for non-zero base.
+                if self.vbo_bases[idx] != pos {
+                    let base_off = (pos as i32) * stride;
+                    for loc in 0..5u32 {
+                        gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, base_off + (loc * 16) as i32);
+                    }
+                    self.vbo_bases[idx] = pos;
+                }
+                match bucket {
+                    UiBucket::Fast => {
+                        gl.use_program(Some(self.fast_prog));
+                        if !fast_set {
+                            gl.uniform_2_f32(self.fast_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.fast_u_inv_glyph.as_ref(), inv_glyph.0, inv_glyph.1);
+                            fast_set = true;
+                        }
+                    }
+                    UiBucket::RoundImg => {
+                        gl.use_program(Some(self.round_img_prog));
+                        if !round_img_set {
+                            gl.uniform_2_f32(self.round_img_u_screen.as_ref(), swf, shf);
+                            round_img_set = true;
+                        }
+                    }
+                    UiBucket::Shape => {
+                        gl.use_program(Some(self.shape_prog));
+                        if !shape_set {
+                            gl.uniform_2_f32(self.shape_u_screen.as_ref(), swf, shf);
+                            shape_set = true;
+                        }
+                    }
+                    UiBucket::Frost => {
+                        gl.use_program(Some(self.frost_prog));
+                        if !frost_set {
+                            gl.uniform_2_f32(self.frost_u_screen.as_ref(), swf, shf);
+                            frost_set = true;
+                        }
+                    }
+                    UiBucket::GlassFlat => {
+                        gl.use_program(Some(self.glass_flat_prog));
+                        if !glass_flat_set {
+                            gl.uniform_2_f32(self.glass_flat_u_screen.as_ref(), swf, shf);
+                            glass_flat_set = true;
+                        }
+                    }
+                    UiBucket::GlassLite => {
+                        gl.use_program(Some(self.glass_lite_prog));
+                        if !glass_lite_set {
+                            gl.uniform_2_f32(self.glass_lite_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.glass_lite_u_inv_screen.as_ref(), inv_scr.0, inv_scr.1);
+                            glass_lite_set = true;
+                        }
+                    }
+                    UiBucket::GlassFull => {
+                        gl.use_program(Some(self.glass_full_prog));
+                        if !glass_full_set {
+                            gl.uniform_2_f32(self.glass_full_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.glass_full_u_inv_screen.as_ref(), inv_scr.0, inv_scr.1);
+                            glass_full_set = true;
+                        }
+                    }
+                }
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, count);
+                pos = end;
+            }
         }
     }
 }
@@ -647,8 +1343,15 @@ pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         gl.tex_image_2d(
-            glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, rows as i32, 0, glow::RGBA,
-            glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rgba)),
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            w as i32,
+            rows as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(rgba)),
         );
         gl.generate_mipmap(glow::TEXTURE_2D);
         gl.bind_texture(glow::TEXTURE_2D, None);
@@ -676,7 +1379,17 @@ pub fn write_frame(gl: &Gl, t: &PageTile, w: u32, h: u32, rgba: &[u8]) {
     unsafe {
         gl.bind_texture(glow::TEXTURE_2D, Some(t.0));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rgba)));
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(rgba)),
+        );
         gl.bind_texture(glow::TEXTURE_2D, None);
     }
 }
@@ -699,8 +1412,8 @@ void main() {
 const PAGE_FS: &str = r#"#version 300 es
 precision mediump float;
 in mediump vec2 v_uv;
-uniform sampler2D u_tex;
-uniform float u_alpha;
+uniform mediump sampler2D u_tex;
+uniform mediump float u_alpha;
 out mediump vec4 o;
 void main() {
     vec4 c = texture(u_tex, v_uv);
@@ -761,18 +1474,18 @@ unsafe fn compile_program(gl: &Gl, vs_src: &str, fs_src: &str) -> glow::Program 
         let vs = gl.create_shader(glow::VERTEX_SHADER).expect("vs");
         gl.shader_source(vs, vs_src);
         gl.compile_shader(vs);
-        assert!(gl.get_shader_compile_status(vs), "PagePass VS: {}", gl.get_shader_info_log(vs));
+        assert!(gl.get_shader_compile_status(vs), "GL VS: {}", gl.get_shader_info_log(vs));
 
         let fs = gl.create_shader(glow::FRAGMENT_SHADER).expect("fs");
         gl.shader_source(fs, fs_src);
         gl.compile_shader(fs);
-        assert!(gl.get_shader_compile_status(fs), "PagePass FS: {}", gl.get_shader_info_log(fs));
+        assert!(gl.get_shader_compile_status(fs), "GL FS: {}", gl.get_shader_info_log(fs));
 
         let prog = gl.create_program().expect("prog");
         gl.attach_shader(prog, vs);
         gl.attach_shader(prog, fs);
         gl.link_program(prog);
-        assert!(gl.get_program_link_status(prog), "PagePass link: {}", gl.get_program_info_log(prog));
+        assert!(gl.get_program_link_status(prog), "GL link: {}", gl.get_program_info_log(prog));
         gl.delete_shader(vs);
         gl.delete_shader(fs);
         prog

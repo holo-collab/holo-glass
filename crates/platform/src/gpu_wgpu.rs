@@ -1428,6 +1428,12 @@ impl Gl {
         self.glass_tier.get()
     }
 
+    /// Always returns `Some(self)` on the pure wgpu backend; matches `gpu_hybrid::Gl::as_wgpu`.
+    #[inline]
+    pub fn as_wgpu(&self) -> Option<&Self> {
+        Some(self)
+    }
+
     /// Forget what was drawn last frame.
     pub fn begin_frame(&self) {
         *self.frame.borrow_mut() = Frame::default();
@@ -2052,12 +2058,20 @@ impl UiPass {
         // Slot 0 is the 1x1 blank dummy; capture k writes into slot k + 1.
         let frost_slot = frame.captures;
         let base = frame.ui.len() as u32;
-        frame.ui.extend_from_slice(items);
+        frame.ui.reserve(items.len());
+        for inst in items {
+            if let Some((edges, n)) = crate::outline::expand_square_outline(inst) {
+                frame.ui.extend_from_slice(&edges[..n]);
+            } else {
+                frame.ui.push(*inst);
+            }
+        }
+        let total_added = frame.ui.len() - base as usize;
         let mut pos = 0usize;
-        while pos < items.len() {
-            let bucket = ui_bucket(&items[pos]);
+        while pos < total_added {
+            let bucket = ui_bucket(&frame.ui[base as usize + pos]);
             let mut end = pos + 1;
-            while end < items.len() && ui_bucket(&items[end]) == bucket {
+            while end < total_added && ui_bucket(&frame.ui[base as usize + end]) == bucket {
                 end += 1;
             }
             let first = base + pos as u32;

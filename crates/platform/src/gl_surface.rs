@@ -4,6 +4,7 @@
 //! keyboard hide/show cycles.
 
 use std::ffi::{CString, c_void};
+use std::sync::Arc;
 
 use khronos_egl as egl;
 use ndk_sys::ANativeWindow;
@@ -19,7 +20,7 @@ pub struct GlSurface {
     built_for: (i32, i32),
     /// The window the surface draws to, held so the refresh rate can be asked for.
     window: *mut ANativeWindow,
-    gl: glow::Context,
+    gl: Arc<glow::Context>,
 }
 
 impl GlSurface {
@@ -51,7 +52,7 @@ impl GlSurface {
             .map_err(|e| format!("eglCreateContext: {e}"))?;
 
         let surface = unsafe { make_surface(&egl, display, config, context, window)? };
-        let gl = unsafe { glow::Context::from_loader_function(|name| load_gl(&egl, name)) };
+        let gl = Arc::new(unsafe { glow::Context::from_loader_function(|name| load_gl(&egl, name)) });
         let built_for = unsafe { (ndk_sys::ANativeWindow_getWidth(window), ndk_sys::ANativeWindow_getHeight(window)) };
         unsafe { ndk_sys::ANativeWindow_acquire(window) };
         let me = GlSurface { egl, display, config, context, surface: Some(surface), built_for, window, gl };
@@ -122,6 +123,10 @@ impl GlSurface {
 
     pub fn gl(&self) -> &glow::Context {
         &self.gl
+    }
+
+    pub fn gl_arc(&self) -> Arc<glow::Context> {
+        Arc::clone(&self.gl)
     }
 
     pub fn size(&self) -> (i32, i32) {

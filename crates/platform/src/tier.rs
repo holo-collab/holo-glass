@@ -111,13 +111,13 @@ pub fn classify_gpu(name: &str, is_cpu: bool, is_discrete: bool) -> GlassTier {
         return GlassTier::Fake;
     }
 
-    // Qualcomm Adreno: 530/540/620+/7xx/8xx handle Full; 610..=619 -> Lite; <520 -> Fake.
+    // Qualcomm Adreno: 620+/7xx/8xx handle Full; 520..=540 & 610..=619 -> Lite; <520 -> Fake.
     if l.contains("adreno") {
         if let Some(n) = parse_model_num(&l, "adreno") {
             if n < 520 {
                 return GlassTier::Fake;
             }
-            if (610..=619).contains(&n) {
+            if (520..=540).contains(&n) || (610..=619).contains(&n) {
                 return GlassTier::Lite;
             }
             return GlassTier::Full;
@@ -290,7 +290,8 @@ mod tests {
         assert_eq!(classify_gpu("Apple A18 Pro GPU", false, false), GlassTier::Full);
 
         // Qualcomm Adreno
-        assert_eq!(classify_gpu("Adreno (TM) 530", false, false), GlassTier::Full);
+        assert_eq!(classify_gpu("Adreno (TM) 530", false, false), GlassTier::Lite);
+        assert_eq!(classify_gpu("Adreno (TM) 540", false, false), GlassTier::Lite);
         assert_eq!(classify_gpu("Adreno (TM) 740", false, false), GlassTier::Full);
         assert_eq!(classify_gpu("Adreno (TM) 610", false, false), GlassTier::Lite);
         assert_eq!(classify_gpu("Adreno (TM) 619", false, false), GlassTier::Lite);

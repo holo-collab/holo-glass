@@ -19,6 +19,8 @@ pollster = { version = "0.4", optional = true }
 debug-props = []
 # Draw with wgpu (Vulkan, DirectX 12, Metal) instead of OpenGL ES: the desktop app.
 wgpu = ["dep:wgpu", "dep:pollster"]
+# Runtime hybrid backend: wgpu primary with direct native OpenGL ES 3 fallback (Android legacy GPUs).
+gl-fallback = ["wgpu"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-sys = "0.6"

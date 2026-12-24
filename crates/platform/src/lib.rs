@@ -4,11 +4,19 @@
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod ct_raster;
 pub mod fonts;
+mod outline;
 #[cfg(not(feature = "wgpu"))]
 #[path = "gpu_gl.rs"]
 pub mod gpu;
-#[cfg(feature = "wgpu")]
+#[cfg(all(feature = "wgpu", not(feature = "gl-fallback")))]
 #[path = "gpu_wgpu.rs"]
+pub mod gpu;
+#[cfg(all(feature = "wgpu", feature = "gl-fallback"))]
+pub mod gpu_gl;
+#[cfg(all(feature = "wgpu", feature = "gl-fallback"))]
+pub mod gpu_wgpu;
+#[cfg(all(feature = "wgpu", feature = "gl-fallback"))]
+#[path = "gpu_hybrid.rs"]
 pub mod gpu;
 pub use gpu::Gl;
 #[cfg(target_os = "android")]
