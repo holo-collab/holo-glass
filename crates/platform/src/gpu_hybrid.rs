@@ -145,6 +145,11 @@ pub fn grow(gl: &Gl, t: &mut Texture, format: Format, w: u32, old_h: u32, new_h:
     }
 }
 
+pub enum RetainedUi {
+    Wgpu(gpu_wgpu::RetainedUi),
+    Gl(gpu_gl::RetainedUi),
+}
+
 pub enum UiPass {
     Wgpu(gpu_wgpu::UiPass),
     Gl(gpu_gl::UiPass),
@@ -155,6 +160,52 @@ impl UiPass {
         match gl {
             Gl::Wgpu(g) => Self::Wgpu(gpu_wgpu::UiPass::new(g)),
             Gl::Gl(g) => Self::Gl(gpu_gl::UiPass::new(g)),
+        }
+    }
+
+    pub fn new_retained(gl: &Gl) -> RetainedUi {
+        match gl {
+            Gl::Wgpu(g) => RetainedUi::Wgpu(gpu_wgpu::UiPass::new_retained(g)),
+            Gl::Gl(g) => RetainedUi::Gl(gpu_gl::UiPass::new_retained(g)),
+        }
+    }
+
+    pub fn destroy_retained(gl: &Gl, r: RetainedUi) {
+        match (gl, r) {
+            (Gl::Wgpu(g), RetainedUi::Wgpu(ru)) => gpu_wgpu::UiPass::destroy_retained(g, ru),
+            (Gl::Gl(g), RetainedUi::Gl(ru)) => gpu_gl::UiPass::destroy_retained(g, ru),
+            _ => panic!("mismatched Gl and RetainedUi backend"),
+        }
+    }
+
+    pub fn upload_retained(&mut self, gl: &Gl, r: &mut RetainedUi, items: &[Instance]) {
+        match (self, gl, r) {
+            (Self::Wgpu(p), Gl::Wgpu(g), RetainedUi::Wgpu(ru)) => p.upload_retained(g, ru, items),
+            (Self::Gl(p), Gl::Gl(g), RetainedUi::Gl(ru)) => p.upload_retained(g, ru, items),
+            _ => panic!("mismatched UiPass/Gl/RetainedUi backend"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_retained(
+        &mut self,
+        gl: &Gl,
+        icons: &Texture,
+        glyphs: &Texture,
+        r: &mut RetainedUi,
+        screen: (i32, i32),
+        offset: (f32, f32),
+        scissor: Option<Rect>,
+        clear_rgba: Option<[f32; 4]>,
+    ) {
+        match (self, gl, icons, glyphs, r) {
+            (Self::Wgpu(p), Gl::Wgpu(g), Texture::Wgpu(i), Texture::Wgpu(glp), RetainedUi::Wgpu(ru)) => {
+                p.draw_retained(g, i, glp, ru, screen, offset, scissor, clear_rgba)
+            }
+            (Self::Gl(p), Gl::Gl(g), Texture::Gl(i), Texture::Gl(glp), RetainedUi::Gl(ru)) => {
+                p.draw_retained(g, i, glp, ru, screen, offset, scissor, clear_rgba)
+            }
+            _ => panic!("mismatched UiPass/Gl/Texture/RetainedUi backend"),
         }
     }
 

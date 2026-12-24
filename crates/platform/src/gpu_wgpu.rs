@@ -55,6 +55,8 @@ enum Op {
     Page { bind: wgpu::BindGroup, index: u32 },
     /// Clears a rectangle (whole pixels) to see-through: where the HDR video goes.
     Hole(Rect),
+    /// Restricts subsequent draws to `Some(rect)` in screen pixels, or full target when `None`.
+    Scissor(Option<Rect>),
     /// Frosted glass: blur the regions of what is drawn so far into `frost.slots[slot]`.
     Capture(Capture),
 }
@@ -1610,7 +1612,7 @@ impl Gl {
                                 }
                             }
                             Op::Page { bind, index } => culled.push(Op::Page { bind: bind.clone(), index: *index }),
-                            Op::Hole(_) | Op::Capture(_) => {}
+                            Op::Scissor(_) | Op::Hole(_) | Op::Capture(_) => {}
                         }
                     }
                     per_region.push(culled);
@@ -1738,6 +1740,18 @@ impl Gl {
                     pass.set_vertex_buffer(0, buf.slice(..));
                     ui_bound = false;
                     pass.draw(0..4, *index..index + 1);
+                }
+                (Op::Scissor(rect), _, _) if !replay => {
+                    match rect {
+                        Some(r) => {
+                            let x0 = r.x.max(0.0).floor() as u32;
+                            let y0 = r.y.max(0.0).floor() as u32;
+                            let x1 = ((r.x + r.w).ceil().max(0.0) as u32).min(size.0);
+                            let y1 = ((r.y + r.h).ceil().max(0.0) as u32).min(size.1);
+                            pass.set_scissor_rect(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
+                        }
+                        None => pass.set_scissor_rect(0, 0, size.0, size.1),
+                    }
                 }
                 (Op::Hole(r), _, _) if !replay => {
                     let x0 = r.x.max(0.0).floor() as u32;
@@ -2004,6 +2018,12 @@ struct UiBound {
     round_img: wgpu::BindGroup,
 }
 
+/// Cached UI instances for scroll-offset drawing on `wgpu` backends.
+pub struct RetainedUi {
+    items: Vec<Instance>,
+    ranges: Vec<(UiBucket, usize, usize)>,
+}
+
 /// Every shape, icon and letter, in one instanced draw per contiguous shader-bucket run.
 pub struct UiPass {
     bound: Option<UiBound>,
@@ -2012,6 +2032,73 @@ pub struct UiPass {
 impl UiPass {
     pub fn new(_gl: &Gl) -> UiPass {
         UiPass { bound: None }
+    }
+
+    pub fn new_retained(_gl: &Gl) -> RetainedUi {
+        RetainedUi { items: Vec::new(), ranges: Vec::new() }
+    }
+
+    pub fn destroy_retained(_gl: &Gl, _r: RetainedUi) {}
+
+    pub fn upload_retained(&mut self, _gl: &Gl, r: &mut RetainedUi, items: &[Instance]) {
+        r.items.clear();
+        r.items.reserve(items.len());
+        for inst in items {
+            if let Some((edges, n)) = crate::outline::expand_square_outline(inst) {
+                r.items.extend_from_slice(&edges[..n]);
+            } else {
+                r.items.push(*inst);
+            }
+        }
+        r.ranges.clear();
+        let mut pos = 0usize;
+        while pos < r.items.len() {
+            let bucket = ui_bucket(&r.items[pos]);
+            let mut end = pos + 1;
+            while end < r.items.len() && ui_bucket(&r.items[end]) == bucket {
+                end += 1;
+            }
+            r.ranges.push((bucket, pos, end));
+            pos = end;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_retained(
+        &mut self,
+        gl: &Gl,
+        icons: &Texture,
+        glyphs: &Texture,
+        r: &mut RetainedUi,
+        _screen: (i32, i32),
+        offset: (f32, f32),
+        scissor: Option<Rect>,
+        clear_rgba: Option<[f32; 4]>,
+    ) {
+        if clear_rgba.is_some() {
+            gl.begin_frame();
+        }
+        if r.items.is_empty() {
+            return;
+        }
+        if let Some(sc) = scissor {
+            gl.frame.borrow_mut().ops.push(Op::Scissor(Some(sc)));
+        }
+        let (ox, oy) = offset;
+        let shifted: Vec<Instance> = r
+            .items
+            .iter()
+            .map(|inst| {
+                let mut i = *inst;
+                i.rect[0] += ox;
+                i.rect[1] += oy;
+                i
+            })
+            .collect();
+        self.draw(gl, icons, glyphs, &shifted, _screen, false);
+        if scissor.is_some() {
+            gl.frame.borrow_mut().ops.push(Op::Scissor(None));
+        }
     }
 
     /// `clear: true` starts the frame over first.

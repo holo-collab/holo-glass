@@ -1,7 +1,100 @@
 //! The one renderer: every shape, icon and glyph in a single instanced draw call.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add(u64::from(u32::from_ne_bytes(bytes[..4].try_into().unwrap())));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            self.add(u64::from(u16::from_ne_bytes(bytes[..2].try_into().unwrap())));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+#[inline]
+fn fx_run_hash(s: &str, size_key: u32, weight: Weight, max_w_bits: u32, spacing_bits: u32) -> u64 {
+    let mut h = FxHasher::default();
+    s.hash(&mut h);
+    h.write_u32(size_key);
+    h.write_u8(weight as u8);
+    h.write_u32(max_w_bits);
+    h.write_u32(spacing_bits);
+    h.finish()
+}
+
+struct CachedQuad {
+    dx: f32,
+    dy: f32,
+    w: f32,
+    h: f32,
+    uv: [f32; 4],
+}
+
+struct CachedRun {
+    text: String,
+    size_key: u32,
+    weight: Weight,
+    max_w_bits: u32,
+    spacing_bits: u32,
+    width: f32,
+    truncated: bool,
+    quads: Box<[CachedQuad]>,
+    last: u64,
+}
+
+const TEXT_RUN_CACHE_MAX: usize = 512;
 
 use holo_glass_draw::atlas::ShelfPacker;
 use holo_glass_draw::batch::Batch;
@@ -61,6 +154,11 @@ pub fn text_log_overlay_from() -> Option<usize> {
 
 pub fn text_log_stop() {
     TEXT_LOG.with(|l| *l.borrow_mut() = None);
+}
+
+/// True when `text_log_start` is active (used to bypass retained scroll caches in automated tests).
+pub fn text_log_active() -> bool {
+    TEXT_LOG.with(|l| l.borrow().is_some())
 }
 
 /// Switches for testing the letter atlas on a real phone. Built in only with the `debug-props`
@@ -220,9 +318,17 @@ pub struct Renderer {
     icon_asked_last: (u32, u32),
     cfg: RendererConfig,
     glyphs: Atlas,
-    glyph_keys: HashMap<(GlyphKey, u32, Weight), Option<GlyphSlot>>,
+    glyph_keys: FxHashMap<(GlyphKey, u32, Weight), Option<GlyphSlot>>,
+    /// Flat O(1) ASCII glyph slot lookup per `(size_key, weight)` — zero hashing for Latin/digits.
+    ascii_glyphs: Vec<((u32, Weight), Box<[Option<Option<GlyphSlot>>; 128]>)>,
+    /// Bounded cache of laid-out non-shaping text runs (shifted directly by `(x, baseline)`).
+    text_runs: FxHashMap<u64, CachedRun>,
     /// Cached R8 icon masks stored inside the glyph atlas (1 quad per icon instead of hundreds of scanline rects).
-    mask_keys: HashMap<(u64, u32, u32), [f32; 4]>,
+    mask_keys: FxHashMap<(u64, u32, u32), [f32; 4]>,
+    /// Monotonic counter bumped on every icon/glyph atlas mutation so retained scroll caches stay exact.
+    atlas_epoch: u64,
+    /// GPU-resident retained UI buffers (slot 0: scrollable body).
+    retained: [Option<gpu::RetainedUi>; 2],
     /// The tallest the letter atlas may grow (the chip's limit, or `GLYPH_ATLAS_MAX_H`).
     glyph_max_h: u32,
     /// Makes a texture taller (replaceable so a test can report a failure).
@@ -323,8 +429,12 @@ impl Renderer {
             frame: 0,
             evict_pending: false,
             cfg,
-            glyph_keys: HashMap::new(),
-            mask_keys: HashMap::new(),
+            glyph_keys: FxHashMap::default(),
+            ascii_glyphs: Vec::with_capacity(8),
+            text_runs: FxHashMap::default(),
+            mask_keys: FxHashMap::default(),
+            atlas_epoch: 1,
+            retained: [None, None],
             // Regular is needed by every screen (and for line heights): load it now.
             fonts: [None, Some(fonts::load_weight(Weight::Regular)), None, None],
             last_log: Instant::now() - Duration::from_secs(60),
@@ -379,10 +489,34 @@ impl Renderer {
     /// and as many of the next most recent as fill half the atlas, and pack them again from the top.
     /// The rest are made again when they are next needed.
     fn evict_glyphs(&mut self, gl: &Gl) {
+        // Sync recency timestamps from fast caches right before eviction (zero cost on normal frames).
+        for &((size_key, weight), ref table) in &self.ascii_glyphs {
+            for (ci, entry) in table.iter().enumerate() {
+                if let Some(Some(ag)) = entry
+                    && let Some(c) = char::from_u32(ci as u32)
+                    && let Some(Some(kg)) = self.glyph_keys.get_mut(&(GlyphKey::Char(c), size_key, weight))
+                    && ag.last > kg.last
+                {
+                    kg.last = ag.last;
+                }
+            }
+        }
+        for run in self.text_runs.values() {
+            for c in run.text.chars() {
+                if let Some(Some(kg)) = self.glyph_keys.get_mut(&(GlyphKey::Char(c), run.size_key, run.weight))
+                    && run.last > kg.last
+                {
+                    kg.last = run.last;
+                }
+            }
+        }
         let (w, h) = self.glyphs.packer.size();
         let room = (w as u64 * h as u64) / 2;
         let mut all: Vec<((GlyphKey, u32, Weight), Option<GlyphSlot>)> = self.glyph_keys.drain().collect();
+        self.ascii_glyphs.clear();
+        self.text_runs.clear();
         self.mask_keys.clear();
+        self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
         all.sort_by_key(|(_, s)| std::cmp::Reverse(s.map_or(u64::MAX, |g| g.last)));
         self.glyphs.packer.reset();
         self.glyphs.full = false;
@@ -421,8 +555,50 @@ impl Renderer {
     pub fn trim_glyphs(&mut self) {
         self.glyphs.packer.reset();
         self.glyphs.full = false;
-        self.glyph_keys = HashMap::new();
+        self.glyph_keys = FxHashMap::default();
+        self.ascii_glyphs.clear();
+        self.text_runs.clear();
         self.mask_keys.clear();
+        self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
+    }
+
+    /// Monotonic counter incremented whenever the icon or glyph atlas changes.
+    pub fn atlas_epoch(&self) -> u64 {
+        self.atlas_epoch
+    }
+
+    /// Uploads `batch` into a GPU-resident retained UI slot (e.g. scrollable body).
+    pub fn retained_upload(&mut self, gl: &Gl, slot: usize, batch: &Batch) {
+        let ru = self.retained[slot].get_or_insert_with(|| gpu::UiPass::new_retained(gl));
+        let ordered = batch.in_draw_order();
+        let items = ordered.as_deref().unwrap_or(batch.instances());
+        self.pass.upload_retained(gl, ru, items);
+    }
+
+    /// Draws a previously uploaded retained UI slot with a GPU vertex-shader offset and optional scissor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retained_draw(
+        &mut self,
+        gl: &Gl,
+        slot: usize,
+        screen: (i32, i32),
+        offset: (f32, f32),
+        scissor: Option<Rect>,
+        clear_rgba: Option<[f32; 4]>,
+    ) {
+        let Some(ru) = self.retained[slot].as_mut() else { return };
+        gpu::set_glass_tier(gl, self.glass_tier);
+        self.pass.draw_retained(gl, &self.icons.tex, &self.glyphs.tex, ru, screen, offset, scissor, clear_rgba);
+        if clear_rgba.is_some() {
+            self.captured = true;
+        }
+    }
+
+    /// Releases a retained GPU UI slot.
+    pub fn retained_clear(&mut self, gl: &Gl, slot: usize) {
+        if let Some(ru) = self.retained[slot].take() {
+            gpu::UiPass::destroy_retained(gl, ru);
+        }
     }
 
     /// Draws an R8 coverage mask cached inside the glyph atlas (padded by 1 transparent texel on
@@ -464,6 +640,7 @@ impl Renderer {
             };
             let uv = [raw_uv[0] + 1.0, raw_uv[1] + 1.0, raw_uv[2] - 1.0, raw_uv[3] - 1.0];
             self.mask_keys.insert(mk, uv);
+            self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
             uv
         };
         batch.glyph(Rect::new(x, y, w as f32, h as f32), uv, color);
@@ -510,6 +687,7 @@ impl Renderer {
         }
         log::info!("icon atlas grown {}x{} -> {}x{need} for {count} icons", self.cfg.image_atlas.0, self.icon_h, self.cfg.image_atlas.0);
         self.icon_h = need;
+        self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
         if let Some(p) = self.icon_slots.as_mut() {
             p.grow(need);
         }
@@ -551,6 +729,7 @@ impl Renderer {
     pub fn forget_icon(&mut self, key: &str) {
         if let Some(slots) = self.icon_slots.as_mut() {
             slots.forget(key);
+            self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
         }
     }
 
@@ -577,6 +756,7 @@ impl Renderer {
             return None;
         };
         gpu::write(gl, &self.icons.tex, Format::Rgba8, x, y, w, h, rgba);
+        self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
         Some(self.slot_uv((x, y), w))
     }
 
@@ -707,6 +887,39 @@ impl Renderer {
             }
             return width;
         }
+        let max_w_bits = max_w.to_bits();
+        let spacing_bits = spacing_px.to_bits();
+        let run_key = fx_run_hash(s, size_key, weight, max_w_bits, spacing_bits);
+        let frame = self.frame;
+        if !self.evict_pending
+            && let Some(run) = self.text_runs.get_mut(&run_key)
+            && run.size_key == size_key
+            && run.weight == weight
+            && run.max_w_bits == max_w_bits
+            && run.spacing_bits == spacing_bits
+            && run.text == s
+        {
+            run.last = frame;
+            let width = run.width;
+            let truncated = run.truncated;
+            TEXT_LOG.with(|l| {
+                if let Some(v) = l.borrow_mut().as_mut() {
+                    v.push(DrawnText {
+                        text: s.to_string(),
+                        x,
+                        baseline,
+                        em_px,
+                        width,
+                        max_w,
+                        truncated,
+                    });
+                }
+            });
+            for q in run.quads.iter() {
+                batch.glyph(Rect::new(x + q.dx, baseline + q.dy, q.w, q.h), q.uv, color);
+            }
+            return width;
+        }
         let (line_w, truncated) = layout_line_into(s, px, max_w, fonts, &mut self.line_scratch);
         let width = line_w + spacing_px * self.line_scratch.len().saturating_sub(1) as f32;
         TEXT_LOG.with(|l| {
@@ -733,36 +946,86 @@ impl Renderer {
             self.evict_glyphs(gl);
         }
         let scratch = std::mem::take(&mut self.line_scratch);
+        let mut quads: Vec<CachedQuad> = Vec::with_capacity(scratch.len());
+        let mut all_cached = true;
+        let ascii_idx = self.ascii_glyphs.iter().position(|(k, _)| *k == (size_key, weight)).unwrap_or_else(|| {
+            let idx = self.ascii_glyphs.len();
+            self.ascii_glyphs.push(((size_key, weight), Box::new([None; 128])));
+            idx
+        });
         for (n, &(c, gx)) in scratch.iter().enumerate() {
-            let key = (GlyphKey::Char(c), size_key, weight);
-            let frame = self.frame;
-            let slot = match self.glyph_keys.get_mut(&key) {
-                Some(slot) => {
-                    if let Some(g) = slot {
-                        g.last = frame;
-                    }
-                    *slot
+            let slot = if (c as u32) < 128
+                && let Some(cached) = self.ascii_glyphs[ascii_idx].1[c as usize]
+            {
+                if let Some(mut g) = cached {
+                    g.last = frame;
+                    self.ascii_glyphs[ascii_idx].1[c as usize] = Some(Some(g));
+                    Some(g)
+                } else {
+                    None
                 }
-                None => {
-                    let t = Instant::now();
-                    let made = self.make_glyph(gl, GlyphKey::Char(c), px, weight);
-                    self.spent_glyphs += t.elapsed();
-                    match made {
-                        Some(slot) => {
-                            self.glyph_keys.insert(key, slot);
-                            slot
+            } else {
+                let key = (GlyphKey::Char(c), size_key, weight);
+                let resolved = match self.glyph_keys.get_mut(&key) {
+                    Some(slot) => {
+                        if let Some(g) = slot {
+                            g.last = frame;
                         }
-                        None => {
-                            self.redraw = true;
-                            None
+                        *slot
+                    }
+                    None => {
+                        let t = Instant::now();
+                        let made = self.make_glyph(gl, GlyphKey::Char(c), px, weight);
+                        self.spent_glyphs += t.elapsed();
+                        match made {
+                            Some(slot) => {
+                                self.glyph_keys.insert(key, slot);
+                                slot
+                            }
+                            None => {
+                                self.redraw = true;
+                                all_cached = false;
+                                None
+                            }
                         }
                     }
+                };
+                if (c as u32) < 128 && (all_cached || resolved.is_some()) {
+                    self.ascii_glyphs[ascii_idx].1[c as usize] = Some(resolved);
                 }
+                resolved
             };
             if let Some(g) = slot {
                 let gx = gx + n as f32 * spacing_px;
-                batch.glyph(Rect::new(x + gx + g.left, baseline + g.top, g.w, g.h), g.uv, color);
+                let dx = gx + g.left;
+                let dy = g.top;
+                batch.glyph(Rect::new(x + dx, baseline + dy, g.w, g.h), g.uv, color);
+                if all_cached {
+                    quads.push(CachedQuad { dx, dy, w: g.w, h: g.h, uv: g.uv });
+                }
             }
+        }
+        if all_cached && !scratch.is_empty() && s.len() <= 160 {
+            if self.text_runs.len() >= TEXT_RUN_CACHE_MAX {
+                let mut ages: Vec<u64> = self.text_runs.values().map(|r| r.last).collect();
+                ages.sort_unstable();
+                let cutoff = ages[ages.len() / 2];
+                self.text_runs.retain(|_, r| r.last >= cutoff);
+            }
+            self.text_runs.insert(
+                run_key,
+                CachedRun {
+                    text: s.to_string(),
+                    size_key,
+                    weight,
+                    max_w_bits,
+                    spacing_bits,
+                    width,
+                    truncated,
+                    quads: quads.into_boxed_slice(),
+                    last: frame,
+                },
+            );
         }
         self.line_scratch = scratch;
         width
@@ -787,6 +1050,9 @@ impl Renderer {
         while uv.is_none() && self.grow_glyphs(gl) {
             uv = self.glyphs.put(gl, g.w, g.h, &g.coverage);
         }
+        if uv.is_some() {
+            self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
+        }
         uv.map(|uv| Some(GlyphSlot { uv, w: g.w as f32, h: g.h as f32, left: g.left, top: g.top, px, last: self.frame }))
     }
 
@@ -808,6 +1074,7 @@ impl Renderer {
         }
         self.glyphs.packer.grow(new_h);
         self.glyphs.full = false;
+        self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
         log::info!("glyph atlas grown {w}x{old_h} -> {w}x{new_h}");
         true
     }

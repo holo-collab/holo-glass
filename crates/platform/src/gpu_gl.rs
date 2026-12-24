@@ -14,7 +14,7 @@ use glow::HasContext;
 use holo_glass_draw::Rect;
 use holo_glass_draw::batch::Instance;
 
-const GL_RING: usize = 3;
+const GL_RING: usize = 5;
 
 /// Handle to a native OpenGL ES 3.0 context plus its active glass rendering tier.
 pub struct Gl {
@@ -193,13 +193,14 @@ layout(location = 1) in mediump vec4 a_color;
 layout(location = 2) in vec4 a_uv;
 layout(location = 3) in mediump vec4 a_params;
 uniform vec2 u_screen;
+uniform vec2 u_offset;
 uniform vec2 u_inv_glyph;
 out mediump vec2 v_uv;
 flat out mediump vec4 v_color;
 flat out mediump float v_kind;
 void main() {
     vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-    vec2 p = a_rect.xy + c * a_rect.zw;
+    vec2 p = a_rect.xy + u_offset + c * a_rect.zw;
     vec2 uv = mix(a_uv.xy, a_uv.zw, c);
     vec2 shape_uv = vec2(a_uv.x, a_uv.y < 0.0 ? (1.0 - c.y) : c.y);
     float kind = a_params.w;
@@ -242,13 +243,14 @@ layout(location = 1) in mediump vec4 a_color;
 layout(location = 2) in vec4 a_uv;
 layout(location = 4) in vec4 a_extra;
 uniform vec2 u_screen;
+uniform vec2 u_offset;
 out vec2 v_p;
 out mediump vec2 v_uv;
 flat out mediump vec2 v_rad_alpha;
 flat out vec2 v_inner;
 void main() {
     vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-    vec2 p = a_rect.xy + c * a_rect.zw;
+    vec2 p = a_rect.xy + u_offset + c * a_rect.zw;
     vec2 half_size = a_rect.zw * 0.5;
     float r = min(a_extra.x, min(half_size.x, half_size.y));
     v_p = c * a_rect.zw - half_size;
@@ -280,6 +282,7 @@ layout(location = 1) in mediump vec4 a_color;
 layout(location = 3) in vec4 a_params;
 layout(location = 4) in vec4 a_extra;
 uniform vec2 u_screen;
+uniform vec2 u_offset;
 out vec2 v_p;
 flat out mediump vec4 v_color;
 flat out vec4 v_params;
@@ -287,7 +290,7 @@ flat out vec2 v_extra_zw;
 flat out vec2 v_half_size;
 void main() {
     vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-    vec2 p = a_rect.xy + c * a_rect.zw;
+    vec2 p = a_rect.xy + u_offset + c * a_rect.zw;
     vec2 half_size = a_rect.zw * 0.5;
     v_p = c * a_rect.zw - half_size;
     v_color = a_color;
@@ -331,6 +334,7 @@ layout(location = 1) in mediump vec4 a_color;
 layout(location = 3) in vec4 a_params;
 layout(location = 4) in vec4 a_extra;
 uniform vec2 u_screen;
+uniform vec2 u_offset;
 out vec2 v_p;
 out mediump vec2 v_scr_uv;
 out mediump float v_local_y;
@@ -339,7 +343,7 @@ flat out vec2 v_rad_fade;
 flat out vec2 v_half_size;
 void main() {
     vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-    vec2 pos = a_rect.xy + c * a_rect.zw;
+    vec2 pos = a_rect.xy + u_offset + c * a_rect.zw;
     vec2 half_size = a_rect.zw * 0.5;
     v_p = c * a_rect.zw - half_size;
     v_scr_uv = vec2(pos.x / u_screen.x, 1.0 - pos.y / u_screen.y);
@@ -400,6 +404,7 @@ layout(location = 2) in vec4 a_uv;
 layout(location = 3) in vec4 a_params;
 layout(location = 4) in vec4 a_extra;
 uniform vec2 u_screen;
+uniform vec2 u_offset;
 out vec2 v_p;
 out vec2 v_scr;
 flat out mediump vec4 v_color;
@@ -409,7 +414,7 @@ flat out vec2 v_size;
 flat out vec4 v_live;
 void main() {
     vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-    vec2 pos = a_rect.xy + c * a_rect.zw;
+    vec2 pos = a_rect.xy + u_offset + c * a_rect.zw;
     v_p = c * a_rect.zw - a_rect.zw * 0.5;
     v_scr = pos;
     v_color = a_color;
@@ -886,29 +891,47 @@ struct BlurProg {
 
 /// Every shape, icon, letter, and glass surface rendered via specialized `mediump` GLES3 programs
 /// and a triple-buffered VBO ring.
+/// GPU-resident instance buffer drawn with a vertex-shader `u_offset` and optional `glScissor`
+/// so 120 Hz scrolling avoids per-frame layout, text hashing, and VBO uploads.
+pub struct RetainedUi {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    vbo_cap: usize,
+    vbo_base: usize,
+    ranges: Vec<(UiBucket, i32, i32)>,
+    len: usize,
+}
+
 pub struct UiPass {
     fast_prog: glow::Program,
     fast_u_screen: Option<glow::UniformLocation>,
+    fast_u_offset: Option<glow::UniformLocation>,
     fast_u_inv_glyph: Option<glow::UniformLocation>,
 
     round_img_prog: glow::Program,
     round_img_u_screen: Option<glow::UniformLocation>,
+    round_img_u_offset: Option<glow::UniformLocation>,
 
     shape_prog: glow::Program,
     shape_u_screen: Option<glow::UniformLocation>,
+    shape_u_offset: Option<glow::UniformLocation>,
 
     frost_prog: glow::Program,
     frost_u_screen: Option<glow::UniformLocation>,
+    frost_u_offset: Option<glow::UniformLocation>,
 
     glass_flat_prog: glow::Program,
     glass_flat_u_screen: Option<glow::UniformLocation>,
+    glass_flat_u_offset: Option<glow::UniformLocation>,
 
     glass_lite_prog: glow::Program,
     glass_lite_u_screen: Option<glow::UniformLocation>,
+    glass_lite_u_offset: Option<glow::UniformLocation>,
     glass_lite_u_inv_screen: Option<glow::UniformLocation>,
 
     glass_full_prog: glow::Program,
     glass_full_u_screen: Option<glow::UniformLocation>,
+    glass_full_u_offset: Option<glow::UniformLocation>,
     glass_full_u_inv_screen: Option<glow::UniformLocation>,
 
     blur_full: BlurProg,
@@ -995,20 +1018,27 @@ impl UiPass {
 
             UiPass {
                 fast_u_screen: gl.get_uniform_location(fast_prog, "u_screen"),
+                fast_u_offset: gl.get_uniform_location(fast_prog, "u_offset"),
                 fast_u_inv_glyph: gl.get_uniform_location(fast_prog, "u_inv_glyph"),
                 fast_prog,
                 round_img_u_screen: gl.get_uniform_location(round_img_prog, "u_screen"),
+                round_img_u_offset: gl.get_uniform_location(round_img_prog, "u_offset"),
                 round_img_prog,
                 shape_u_screen: gl.get_uniform_location(shape_prog, "u_screen"),
+                shape_u_offset: gl.get_uniform_location(shape_prog, "u_offset"),
                 shape_prog,
                 frost_u_screen: gl.get_uniform_location(frost_prog, "u_screen"),
+                frost_u_offset: gl.get_uniform_location(frost_prog, "u_offset"),
                 frost_prog,
                 glass_flat_u_screen: gl.get_uniform_location(glass_flat_prog, "u_screen"),
+                glass_flat_u_offset: gl.get_uniform_location(glass_flat_prog, "u_offset"),
                 glass_flat_prog,
                 glass_lite_u_screen: gl.get_uniform_location(glass_lite_prog, "u_screen"),
+                glass_lite_u_offset: gl.get_uniform_location(glass_lite_prog, "u_offset"),
                 glass_lite_u_inv_screen: gl.get_uniform_location(glass_lite_prog, "u_inv_screen"),
                 glass_lite_prog,
                 glass_full_u_screen: gl.get_uniform_location(glass_full_prog, "u_screen"),
+                glass_full_u_offset: gl.get_uniform_location(glass_full_prog, "u_offset"),
                 glass_full_u_inv_screen: gl.get_uniform_location(glass_full_prog, "u_inv_screen"),
                 glass_full_prog,
                 blur_full,
@@ -1205,11 +1235,15 @@ impl UiPass {
 
             gl.bind_vertex_array(Some(self.vaos[idx]));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbos[idx]));
-            if bytes.len() > self.vbo_caps[idx] {
-                let cap = bytes.len().next_power_of_two().max(16 * 1024);
-                gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STREAM_DRAW);
-                self.vbo_caps[idx] = cap;
-            }
+            let cap = if bytes.len() > self.vbo_caps[idx] {
+                let c = bytes.len().next_power_of_two().max(16 * 1024);
+                self.vbo_caps[idx] = c;
+                c
+            } else {
+                self.vbo_caps[idx]
+            };
+            // Orphan the ring slot so Adreno never stalls waiting on a prior in-flight draw.
+            gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STREAM_DRAW);
             gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
 
             gl.active_texture(glow::TEXTURE0);
@@ -1259,6 +1293,7 @@ impl UiPass {
                         gl.use_program(Some(self.fast_prog));
                         if !fast_set {
                             gl.uniform_2_f32(self.fast_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.fast_u_offset.as_ref(), 0.0, 0.0);
                             gl.uniform_2_f32(self.fast_u_inv_glyph.as_ref(), inv_glyph.0, inv_glyph.1);
                             fast_set = true;
                         }
@@ -1267,6 +1302,7 @@ impl UiPass {
                         gl.use_program(Some(self.round_img_prog));
                         if !round_img_set {
                             gl.uniform_2_f32(self.round_img_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.round_img_u_offset.as_ref(), 0.0, 0.0);
                             round_img_set = true;
                         }
                     }
@@ -1274,6 +1310,7 @@ impl UiPass {
                         gl.use_program(Some(self.shape_prog));
                         if !shape_set {
                             gl.uniform_2_f32(self.shape_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.shape_u_offset.as_ref(), 0.0, 0.0);
                             shape_set = true;
                         }
                     }
@@ -1281,6 +1318,7 @@ impl UiPass {
                         gl.use_program(Some(self.frost_prog));
                         if !frost_set {
                             gl.uniform_2_f32(self.frost_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.frost_u_offset.as_ref(), 0.0, 0.0);
                             frost_set = true;
                         }
                     }
@@ -1288,6 +1326,7 @@ impl UiPass {
                         gl.use_program(Some(self.glass_flat_prog));
                         if !glass_flat_set {
                             gl.uniform_2_f32(self.glass_flat_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.glass_flat_u_offset.as_ref(), 0.0, 0.0);
                             glass_flat_set = true;
                         }
                     }
@@ -1295,6 +1334,7 @@ impl UiPass {
                         gl.use_program(Some(self.glass_lite_prog));
                         if !glass_lite_set {
                             gl.uniform_2_f32(self.glass_lite_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.glass_lite_u_offset.as_ref(), 0.0, 0.0);
                             gl.uniform_2_f32(self.glass_lite_u_inv_screen.as_ref(), inv_scr.0, inv_scr.1);
                             glass_lite_set = true;
                         }
@@ -1303,6 +1343,7 @@ impl UiPass {
                         gl.use_program(Some(self.glass_full_prog));
                         if !glass_full_set {
                             gl.uniform_2_f32(self.glass_full_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.glass_full_u_offset.as_ref(), 0.0, 0.0);
                             gl.uniform_2_f32(self.glass_full_u_inv_screen.as_ref(), inv_scr.0, inv_scr.1);
                             glass_full_set = true;
                         }
@@ -1310,6 +1351,228 @@ impl UiPass {
                 }
                 gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, count);
                 pos = end;
+            }
+        }
+    }
+
+    pub fn new_retained(gl: &Gl) -> RetainedUi {
+        unsafe {
+            let stride = std::mem::size_of::<Instance>() as i32;
+            let vao = gl.create_vertex_array().expect("retained vao");
+            let vbo = gl.create_buffer().expect("retained vbo");
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            for loc in 0..5u32 {
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, (loc * 16) as i32);
+                gl.vertex_attrib_divisor(loc, 1);
+            }
+            gl.bind_vertex_array(None);
+            RetainedUi { vao, vbo, vbo_cap: 0, vbo_base: 0, ranges: Vec::new(), len: 0 }
+        }
+    }
+
+    pub fn destroy_retained(gl: &Gl, r: RetainedUi) {
+        unsafe {
+            gl.delete_buffer(r.vbo);
+            gl.delete_vertex_array(r.vao);
+        }
+    }
+
+    pub fn upload_retained(&mut self, gl: &Gl, r: &mut RetainedUi, items: &[Instance]) {
+        self.scratch.clear();
+        self.scratch.reserve(items.len());
+        for inst in items {
+            if let Some((edges, n)) = crate::outline::expand_square_outline(inst) {
+                self.scratch.extend_from_slice(&edges[..n]);
+            } else {
+                self.scratch.push(*inst);
+            }
+        }
+        let upload = self.scratch.as_slice();
+        let tier = gl.glass_tier();
+        r.ranges.clear();
+        let mut pos = 0usize;
+        while pos < upload.len() {
+            let bucket = ui_bucket(&upload[pos], tier);
+            let mut end = pos + 1;
+            while end < upload.len() && ui_bucket(&upload[end], tier) == bucket {
+                end += 1;
+            }
+            r.ranges.push((bucket, pos as i32, (end - pos) as i32));
+            pos = end;
+        }
+        r.len = upload.len();
+        if upload.is_empty() {
+            return;
+        }
+        let bytes = bytemuck::cast_slice(upload);
+        unsafe {
+            gl.bind_vertex_array(Some(r.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(r.vbo));
+            let cap = if bytes.len() > r.vbo_cap {
+                let c = bytes.len().next_power_of_two().max(16 * 1024);
+                r.vbo_cap = c;
+                c
+            } else {
+                r.vbo_cap
+            };
+            gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STATIC_DRAW);
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+            let stride = std::mem::size_of::<Instance>() as i32;
+            if r.vbo_base != 0 {
+                for loc in 0..5u32 {
+                    gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, (loc * 16) as i32);
+                }
+                r.vbo_base = 0;
+            }
+            gl.bind_vertex_array(None);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_retained(
+        &mut self,
+        gl: &Gl,
+        icons: &Texture,
+        glyphs: &Texture,
+        r: &mut RetainedUi,
+        screen: (i32, i32),
+        offset: (f32, f32),
+        scissor: Option<Rect>,
+        clear_rgba: Option<[f32; 4]>,
+    ) {
+        let (sw, sh) = (screen.0.max(1), screen.1.max(1));
+        let swf = sw as f32;
+        let shf = sh as f32;
+        let (ox, oy) = offset;
+        unsafe {
+            gl.viewport(0, 0, sw, sh);
+            gl.disable(glow::SCISSOR_TEST);
+            if let Some([cr, cg, cb, ca]) = clear_rgba {
+                gl.clear_color(cr, cg, cb, ca);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            if r.ranges.is_empty() {
+                return;
+            }
+            let use_scissor = if let Some(sc) = scissor {
+                let x0 = sc.x.max(0.0).floor() as i32;
+                let y0_top = sc.y.max(0.0).floor() as i32;
+                let x1 = ((sc.x + sc.w).ceil().max(0.0) as i32).min(sw);
+                let y1_top = ((sc.y + sc.h).ceil().max(0.0) as i32).min(sh);
+                if x1 <= x0 || y1_top <= y0_top {
+                    return;
+                }
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(x0, sh - y1_top, x1 - x0, y1_top - y0_top);
+                true
+            } else {
+                false
+            };
+
+            let stride = std::mem::size_of::<Instance>() as i32;
+            gl.bind_vertex_array(Some(r.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(r.vbo));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(icons.tex));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(glyphs.tex));
+            if let Some(f) = self.frost.as_ref() {
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(f.out.tex));
+                if let Some(g) = f.grab.as_ref() {
+                    gl.active_texture(glow::TEXTURE3);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
+                }
+            }
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+
+            let inv_glyph = (1.0 / glyphs.size.0.max(1) as f32, 1.0 / glyphs.size.1.max(1) as f32);
+            let inv_scr = (1.0 / swf, 1.0 / shf);
+            let mut fast_set = false;
+            let mut round_img_set = false;
+            let mut shape_set = false;
+            let mut frost_set = false;
+            let mut glass_flat_set = false;
+            let mut glass_lite_set = false;
+            let mut glass_full_set = false;
+
+            for &(bucket, first, count) in &r.ranges {
+                let first_u = first as usize;
+                if r.vbo_base != first_u {
+                    let base_off = first * stride;
+                    for loc in 0..5u32 {
+                        gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, base_off + (loc * 16) as i32);
+                    }
+                    r.vbo_base = first_u;
+                }
+                match bucket {
+                    UiBucket::Fast => {
+                        gl.use_program(Some(self.fast_prog));
+                        if !fast_set {
+                            gl.uniform_2_f32(self.fast_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.fast_u_offset.as_ref(), ox, oy);
+                            gl.uniform_2_f32(self.fast_u_inv_glyph.as_ref(), inv_glyph.0, inv_glyph.1);
+                            fast_set = true;
+                        }
+                    }
+                    UiBucket::RoundImg => {
+                        gl.use_program(Some(self.round_img_prog));
+                        if !round_img_set {
+                            gl.uniform_2_f32(self.round_img_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.round_img_u_offset.as_ref(), ox, oy);
+                            round_img_set = true;
+                        }
+                    }
+                    UiBucket::Shape => {
+                        gl.use_program(Some(self.shape_prog));
+                        if !shape_set {
+                            gl.uniform_2_f32(self.shape_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.shape_u_offset.as_ref(), ox, oy);
+                            shape_set = true;
+                        }
+                    }
+                    UiBucket::Frost => {
+                        gl.use_program(Some(self.frost_prog));
+                        if !frost_set {
+                            gl.uniform_2_f32(self.frost_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.frost_u_offset.as_ref(), ox, oy);
+                            frost_set = true;
+                        }
+                    }
+                    UiBucket::GlassFlat => {
+                        gl.use_program(Some(self.glass_flat_prog));
+                        if !glass_flat_set {
+                            gl.uniform_2_f32(self.glass_flat_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.glass_flat_u_offset.as_ref(), ox, oy);
+                            glass_flat_set = true;
+                        }
+                    }
+                    UiBucket::GlassLite => {
+                        gl.use_program(Some(self.glass_lite_prog));
+                        if !glass_lite_set {
+                            gl.uniform_2_f32(self.glass_lite_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.glass_lite_u_offset.as_ref(), ox, oy);
+                            gl.uniform_2_f32(self.glass_lite_u_inv_screen.as_ref(), inv_scr.0, inv_scr.1);
+                            glass_lite_set = true;
+                        }
+                    }
+                    UiBucket::GlassFull => {
+                        gl.use_program(Some(self.glass_full_prog));
+                        if !glass_full_set {
+                            gl.uniform_2_f32(self.glass_full_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.glass_full_u_offset.as_ref(), ox, oy);
+                            gl.uniform_2_f32(self.glass_full_u_inv_screen.as_ref(), inv_scr.0, inv_scr.1);
+                            glass_full_set = true;
+                        }
+                    }
+                }
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, count);
+            }
+            if use_scissor {
+                gl.disable(glow::SCISSOR_TEST);
             }
         }
     }
