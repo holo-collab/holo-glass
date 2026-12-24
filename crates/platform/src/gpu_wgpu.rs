@@ -2327,7 +2327,7 @@ impl UiPass {
         let min_dim = scr.0.min(scr.1);
         let (grab_div, blur_div) = if tier == GlassTier::Lite {
             (8u32, 8u32)
-        } else if min_dim >= 1400 {
+        } else if min_dim >= 1200 {
             (4u32, 8u32)
         } else if min_dim >= 900 {
             (3u32, 6u32)
