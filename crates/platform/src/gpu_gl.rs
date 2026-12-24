@@ -1717,10 +1717,15 @@ fn yuv_matrix_uniforms(color_space: u8, full_range: bool) -> ((f32, f32), (f32, 
 
 /// Uploads `rows` rows of tightly packed RGBA, `w` wide.
 pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
+    let mip = gl.glass_tier() != GlassTier::Lite;
     unsafe {
         let tex = gl.create_texture().expect("page tex");
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            if mip { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR } as i32,
+        );
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
@@ -1736,7 +1741,9 @@ pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
             glow::UNSIGNED_BYTE,
             glow::PixelUnpackData::Slice(Some(rgba)),
         );
-        gl.generate_mipmap(glow::TEXTURE_2D);
+        if mip {
+            gl.generate_mipmap(glow::TEXTURE_2D);
+        }
         gl.bind_texture(glow::TEXTURE_2D, None);
         PageTile(tex)
     }
@@ -1880,15 +1887,20 @@ impl PageDraw {
     }
 
     pub fn draw(&mut self, gl: &Gl, screen: (u32, u32), tiles: &[(&PageTile, Rect)], alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
         unsafe {
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            if a >= 0.999 {
+                gl.disable(glow::BLEND);
+            } else {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
             gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
             gl.active_texture(glow::TEXTURE0);
             gl.uniform_1_i32(self.u_tex.as_ref(), 0);
             gl.uniform_2_f32(self.u_screen.as_ref(), screen.0 as f32, screen.1 as f32);
-            gl.uniform_1_f32(self.u_alpha.as_ref(), alpha.clamp(0.0, 1.0));
+            gl.uniform_1_f32(self.u_alpha.as_ref(), a);
             for (tile, r) in tiles {
                 gl.bind_texture(glow::TEXTURE_2D, Some(tile.0));
                 gl.uniform_4_f32(self.u_rect.as_ref(), r.x, r.y, r.w, r.h);
@@ -1897,6 +1909,10 @@ impl PageDraw {
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_vertex_array(None);
             gl.use_program(None);
+            if a >= 0.999 {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
         }
     }
 

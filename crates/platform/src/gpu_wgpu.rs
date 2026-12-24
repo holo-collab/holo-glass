@@ -52,6 +52,14 @@ enum Op {
     UiGlassLite { slot: usize, first: u32, count: u32 },
     /// Real liquid glass (`kind == 4`): reads `frost.slots[slot].(out, grab_q or grab)`.
     Ui { slot: usize, first: u32, count: u32 },
+    /// GPU-resident retained UI buffer drawn with its own offset uniform (zero CPU copy/upload per frame).
+    Retained {
+        buf: wgpu::Buffer,
+        ranges: std::sync::Arc<[(UiBucket, u32, u32)]>,
+        screen_bind: wgpu::BindGroup,
+        fast_bind: wgpu::BindGroup,
+        round_img_bind: wgpu::BindGroup,
+    },
     Page { bind: wgpu::BindGroup, index: u32 },
     /// Clears a rectangle (whole pixels) to see-through: where the HDR video goes.
     Hole(Rect),
@@ -224,6 +232,7 @@ pub struct Gl {
     pub queue: wgpu::Queue,
     /// The colour format of what is drawn to (the window, or a test picture).
     pub format: wgpu::TextureFormat,
+    screen_layout: wgpu::BindGroupLayout,
     screen_buf: wgpu::Buffer,
     screen_bind: wgpu::BindGroup,
     last_screen: Cell<(u32, u32, u32, u32)>,
@@ -260,7 +269,7 @@ pub struct Gl {
 /// Zero SDF math, zero `textureDimensions`, zero `gl_FragCoord`, and only 7 scalar varyings
 /// so mobile TBDR GPUs (Adreno/Mali/Apple) maintain full wave occupancy at 120 Hz.
 const UI_FAST_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var icons: texture_2d<f32>;
 @group(1) @binding(1) var glyphs: texture_2d<f32>;
@@ -278,7 +287,7 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let _unused = extra.x;
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-    let p = rect.xy + c * rect.zw;
+    let p = rect.xy + screen.offset + c * rect.zw;
     let uv = mix(uvr.xy, uvr.zw, c);
     let shape_uv = vec2<f32>(uvr.x, select(c.y, 1.0 - c.y, uvr.y < 0.0));
     var o: VOut;
@@ -312,7 +321,7 @@ fn fs(
 /// Rounded cover images (`kind == 1`, `extra.x > 0`): only 8 scalar varyings and `sqrt` runs
 /// strictly on the 4 tiny corner quadrants (~3% of pixels), keeping cover grids at 120 Hz.
 const UI_ROUND_IMG_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var icons: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -330,7 +339,7 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let _unused = params.x;
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-    let pos = rect.xy + c * rect.zw;
+    let pos = rect.xy + screen.offset + c * rect.zw;
     let half_size = rect.zw * 0.5;
     let rad = min(extra.x, min(half_size.x, half_size.y));
     var o: VOut;
@@ -360,7 +369,7 @@ fn fs(
 
 /// Rounded rects, stroked borders, and soft shadows: textureless and corner-only `sqrt`.
 const UI_SHAPE_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 
 struct VOut {
@@ -377,7 +386,7 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let _unused = uvr.x;
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-    let pos = rect.xy + c * rect.zw;
+    let pos = rect.xy + screen.offset + c * rect.zw;
     let half_size = rect.zw * 0.5;
     var o: VOut;
     o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
@@ -423,7 +432,7 @@ fn fs(
 /// Frosted glass (`kind == 3`): single backdrop sample without reserving registers for the
 /// multi-tap refractive liquid-glass shader.
 const UI_FROST_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var backdrop: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -443,7 +452,7 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let _unused = uvr.x;
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-    let pos = rect.xy + c * rect.zw;
+    let pos = rect.xy + screen.offset + c * rect.zw;
     let half_size = rect.zw * 0.5;
     var o: VOut;
     o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
@@ -530,7 +539,7 @@ fn ui_glass_lite_source() -> String {
 /// Textureless flat / solid-backed glass (`kind == 4`, `extra.z > 0.5`, non-lens): zero texture
 /// bindings, guarded rim `pow()`, and minimal register footprint for full TBDR wave occupancy.
 const UI_GLASS_FLAT_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 
 struct VOut {
@@ -547,7 +556,7 @@ struct VOut {
 fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>,
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-    let pos = rect.xy + c * rect.zw;
+    let pos = rect.xy + screen.offset + c * rect.zw;
     var o: VOut;
     o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
     o.p = c * rect.zw - rect.zw * 0.5;
@@ -644,7 +653,7 @@ fn fs(
 /// (no HalfGrab, no 8-tap Vogel disc, no refraction) and layers the exact Liquid Glass directional
 /// specular rim, light-theme return edge, and touch-press glow on top.
 const UI_GLASS_LITE_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var backdrop: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -664,7 +673,7 @@ struct VOut {
 fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>,
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-    let pos = rect.xy + c * rect.zw;
+    let pos = rect.xy + screen.offset + c * rect.zw;
     var o: VOut;
     o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
     o.p = c * rect.zw - rect.zw * 0.5;
@@ -803,7 +812,7 @@ mod glass_source_tests {
 }
 
 const UI_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var backdrop: texture_2d<f32>;
 @group(1) @binding(1) var grab: texture_2d<f32>;
@@ -837,7 +846,7 @@ const VOGEL8 = array<vec2<f32>, 8>(
 fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>,
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-    let pos = rect.xy + c * rect.zw;
+    let pos = rect.xy + screen.offset + c * rect.zw;
     var o: VOut;
     o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
     o.p = c * rect.zw - rect.zw * 0.5;
@@ -1279,7 +1288,7 @@ impl Gl {
         let page_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[texture_entry(0), sampler_entry(1)] });
         let screen_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1366,6 +1375,7 @@ impl Gl {
             device,
             queue,
             format,
+            screen_layout,
             screen_buf,
             screen_bind,
             last_screen: Cell::new((0, 0, 0, 0)),
@@ -1471,7 +1481,7 @@ impl Gl {
             self.queue.write_buffer(
                 &self.screen_buf,
                 0,
-                bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 1.0 / gw as f32, 1.0 / gh as f32]),
+                bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 1.0 / gw as f32, 1.0 / gh as f32, 0.0, 0.0, 0.0, 0.0]),
             );
         }
 
@@ -1612,6 +1622,15 @@ impl Gl {
                                 }
                             }
                             Op::Page { bind, index } => culled.push(Op::Page { bind: bind.clone(), index: *index }),
+                            Op::Retained { buf, ranges, screen_bind, fast_bind, round_img_bind } => {
+                                culled.push(Op::Retained {
+                                    buf: buf.clone(),
+                                    ranges: ranges.clone(),
+                                    screen_bind: screen_bind.clone(),
+                                    fast_bind: fast_bind.clone(),
+                                    round_img_bind: round_img_bind.clone(),
+                                });
+                            }
                             Op::Scissor(_) | Op::Hole(_) | Op::Capture(_) => {}
                         }
                     }
@@ -1733,6 +1752,32 @@ impl Gl {
                         ui_bound = true;
                     }
                     pass.draw(0..4, *first..first + count);
+                }
+                (Op::Retained { buf, ranges, screen_bind, fast_bind, round_img_bind }, _, _) => {
+                    pass.set_bind_group(0, screen_bind, &[]);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    for &(bucket, first, end) in ranges.iter() {
+                        match bucket {
+                            UiBucket::Fast => {
+                                pass.set_pipeline(&self.ui_fast_pipeline);
+                                pass.set_bind_group(1, fast_bind, &[]);
+                            }
+                            UiBucket::RoundImg => {
+                                pass.set_pipeline(&self.ui_round_img_pipeline);
+                                pass.set_bind_group(1, round_img_bind, &[]);
+                            }
+                            UiBucket::Shape => {
+                                pass.set_pipeline(&self.ui_shape_pipeline);
+                            }
+                            UiBucket::GlassFlat => {
+                                pass.set_pipeline(&self.ui_glass_flat_pipeline);
+                            }
+                            UiBucket::Frost | UiBucket::Glass => continue,
+                        }
+                        pass.draw(0..4, first..end);
+                    }
+                    pass.set_bind_group(0, &self.screen_bind, &[]);
+                    ui_bound = false;
                 }
                 (Op::Page { bind, index }, _, Some(buf)) => {
                     pass.set_pipeline(&self.page_pipeline);
@@ -2018,10 +2063,14 @@ struct UiBound {
     round_img: wgpu::BindGroup,
 }
 
-/// Cached UI instances for scroll-offset drawing on `wgpu` backends.
+/// GPU-resident cached UI instances for zero-copy scroll-offset drawing on `wgpu` backends.
 pub struct RetainedUi {
-    items: Vec<Instance>,
-    ranges: Vec<(UiBucket, usize, usize)>,
+    buf: Option<wgpu::Buffer>,
+    cap: u64,
+    ranges: std::sync::Arc<[(UiBucket, u32, u32)]>,
+    scratch: Vec<Instance>,
+    screen_buf: wgpu::Buffer,
+    screen_bind: wgpu::BindGroup,
 }
 
 /// Every shape, icon and letter, in one instanced draw per contiguous shader-bucket run.
@@ -2034,32 +2083,69 @@ impl UiPass {
         UiPass { bound: None }
     }
 
-    pub fn new_retained(_gl: &Gl) -> RetainedUi {
-        RetainedUi { items: Vec::new(), ranges: Vec::new() }
+    pub fn new_retained(gl: &Gl) -> RetainedUi {
+        let screen_buf = gl.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("retained screen"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let screen_bind = gl.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &gl.screen_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: screen_buf.as_entire_binding() }],
+        });
+        RetainedUi {
+            buf: None,
+            cap: 0,
+            ranges: std::sync::Arc::from([]),
+            scratch: Vec::new(),
+            screen_buf,
+            screen_bind,
+        }
     }
 
     pub fn destroy_retained(_gl: &Gl, _r: RetainedUi) {}
 
-    pub fn upload_retained(&mut self, _gl: &Gl, r: &mut RetainedUi, items: &[Instance]) {
-        r.items.clear();
-        r.items.reserve(items.len());
+    pub fn upload_retained(&mut self, gl: &Gl, r: &mut RetainedUi, items: &[Instance]) {
+        r.scratch.clear();
+        r.scratch.reserve(items.len());
         for inst in items {
             if let Some((edges, n)) = crate::outline::expand_square_outline(inst) {
-                r.items.extend_from_slice(&edges[..n]);
+                r.scratch.extend_from_slice(&edges[..n]);
             } else {
-                r.items.push(*inst);
+                r.scratch.push(*inst);
             }
         }
-        r.ranges.clear();
+        let mut ranges = Vec::new();
         let mut pos = 0usize;
-        while pos < r.items.len() {
-            let bucket = ui_bucket(&r.items[pos]);
+        while pos < r.scratch.len() {
+            let bucket = ui_bucket(&r.scratch[pos]);
             let mut end = pos + 1;
-            while end < r.items.len() && ui_bucket(&r.items[end]) == bucket {
+            while end < r.scratch.len() && ui_bucket(&r.scratch[end]) == bucket {
                 end += 1;
             }
-            r.ranges.push((bucket, pos, end));
+            ranges.push((bucket, pos as u32, end as u32));
             pos = end;
+        }
+        r.ranges = std::sync::Arc::from(ranges);
+        let bytes: &[u8] = bytemuck::cast_slice(&r.scratch);
+        if bytes.is_empty() {
+            return;
+        }
+        let need = bytes.len() as u64;
+        if r.buf.is_none() || r.cap < need {
+            let cap = need.next_power_of_two().max(16 * 1024);
+            r.buf = Some(gl.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("retained ui"),
+                size: cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            r.cap = cap;
+        }
+        if let Some(buf) = r.buf.as_ref() {
+            gl.queue.write_buffer(buf, 0, bytes);
         }
     }
 
@@ -2070,7 +2156,7 @@ impl UiPass {
         icons: &Texture,
         glyphs: &Texture,
         r: &mut RetainedUi,
-        _screen: (i32, i32),
+        screen: (i32, i32),
         offset: (f32, f32),
         scissor: Option<Rect>,
         clear_rgba: Option<[f32; 4]>,
@@ -2078,26 +2164,70 @@ impl UiPass {
         if clear_rgba.is_some() {
             gl.begin_frame();
         }
-        if r.items.is_empty() {
+        let Some(buf) = r.buf.as_ref() else { return };
+        if r.ranges.is_empty() {
             return;
         }
+        let (fast_bind, round_img_bind) = match &self.bound {
+            Some(b) if b.icons_id == icons.id && b.glyphs_id == glyphs.id => {
+                (b.fast.clone(), b.round_img.clone())
+            }
+            _ => {
+                let fast = gl.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &gl.ui_basic_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&icons.view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&glyphs.view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&gl.smooth) },
+                    ],
+                });
+                let round_img = gl.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &gl.page_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&icons.view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&gl.smooth) },
+                    ],
+                });
+                self.bound = Some(UiBound {
+                    icons_id: icons.id,
+                    glyphs_id: glyphs.id,
+                    fast: fast.clone(),
+                    round_img: round_img.clone(),
+                });
+                (fast, round_img)
+            }
+        };
+        let (gw, gh) = (glyphs.size.0.max(1), glyphs.size.1.max(1));
+        gl.queue.write_buffer(
+            &r.screen_buf,
+            0,
+            bytemuck::cast_slice(&[
+                screen.0.max(1) as f32,
+                screen.1.max(1) as f32,
+                1.0 / gw as f32,
+                1.0 / gh as f32,
+                offset.0,
+                offset.1,
+                0.0,
+                0.0,
+            ]),
+        );
+        let mut frame = gl.frame.borrow_mut();
+        frame.glyph_size = glyphs.size;
         if let Some(sc) = scissor {
-            gl.frame.borrow_mut().ops.push(Op::Scissor(Some(sc)));
+            frame.ops.push(Op::Scissor(Some(sc)));
         }
-        let (ox, oy) = offset;
-        let shifted: Vec<Instance> = r
-            .items
-            .iter()
-            .map(|inst| {
-                let mut i = *inst;
-                i.rect[0] += ox;
-                i.rect[1] += oy;
-                i
-            })
-            .collect();
-        self.draw(gl, icons, glyphs, &shifted, _screen, false);
+        frame.ops.push(Op::Retained {
+            buf: buf.clone(),
+            ranges: r.ranges.clone(),
+            screen_bind: r.screen_bind.clone(),
+            fast_bind,
+            round_img_bind,
+        });
         if scissor.is_some() {
-            gl.frame.borrow_mut().ops.push(Op::Scissor(None));
+            frame.ops.push(Op::Scissor(None));
         }
     }
 
