@@ -1235,15 +1235,11 @@ impl UiPass {
 
             gl.bind_vertex_array(Some(self.vaos[idx]));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbos[idx]));
-            let cap = if bytes.len() > self.vbo_caps[idx] {
-                let c = bytes.len().next_power_of_two().max(16 * 1024);
-                self.vbo_caps[idx] = c;
-                c
-            } else {
-                self.vbo_caps[idx]
-            };
-            // Orphan the ring slot so Adreno never stalls waiting on a prior in-flight draw.
-            gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STREAM_DRAW);
+            if bytes.len() > self.vbo_caps[idx] {
+                let cap = bytes.len().next_power_of_two().max(16 * 1024);
+                gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STREAM_DRAW);
+                self.vbo_caps[idx] = cap;
+            }
             gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
 
             gl.active_texture(glow::TEXTURE0);
@@ -1410,14 +1406,11 @@ impl UiPass {
         unsafe {
             gl.bind_vertex_array(Some(r.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(r.vbo));
-            let cap = if bytes.len() > r.vbo_cap {
-                let c = bytes.len().next_power_of_two().max(16 * 1024);
-                r.vbo_cap = c;
-                c
-            } else {
-                r.vbo_cap
-            };
-            gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STATIC_DRAW);
+            if bytes.len() > r.vbo_cap {
+                let cap = bytes.len().next_power_of_two().max(16 * 1024);
+                gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STATIC_DRAW);
+                r.vbo_cap = cap;
+            }
             gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
             let stride = std::mem::size_of::<Instance>() as i32;
             if r.vbo_base != 0 {
