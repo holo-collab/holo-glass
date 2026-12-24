@@ -15,36 +15,71 @@ pub struct LineLayout {
     pub truncated: bool,
 }
 
-pub fn layout_line(text: &str, px: f32, max_width: f32, m: &impl GlyphMetrics) -> LineLayout {
-    let advances: Vec<(char, f32)> = text.chars().map(|c| (c, m.advance(c, px))).collect();
-    let total: f32 = advances.iter().map(|a| a.1).sum();
-    if total <= max_width {
-        let mut x = 0.0;
-        let glyphs = advances
-            .iter()
-            .map(|&(c, a)| {
-                let at = (c, x);
-                x += a;
-                at
-            })
-            .collect();
-        return LineLayout { glyphs, width: total, truncated: false };
+/// Lay out a single line into a caller-owned buffer (reusing its allocation across frames).
+/// Returns `(width, truncated)`.
+pub fn layout_line_into(
+    text: &str,
+    px: f32,
+    max_width: f32,
+    m: &impl GlyphMetrics,
+    out: &mut Vec<(char, f32)>,
+) -> (f32, bool) {
+    out.clear();
+    let mut x = 0.0;
+    for c in text.chars() {
+        out.push((c, x));
+        x += m.advance(c, px);
+    }
+    if x <= max_width {
+        return (x, false);
     }
     let ellipsis = m.advance(ELLIPSIS, px);
     if ellipsis > max_width {
-        return LineLayout { glyphs: Vec::new(), width: 0.0, truncated: true };
+        out.clear();
+        return (0.0, true);
     }
-    let mut glyphs = Vec::new();
+    let mut keep = out.len();
+    for i in 0..out.len() {
+        let right = out.get(i + 1).map_or(x, |n| n.1);
+        if right + ellipsis > max_width {
+            keep = i;
+            break;
+        }
+    }
+    let cut_x = if keep == 0 { 0.0 } else { out.get(keep).map_or(x, |n| n.1) };
+    out.truncate(keep);
+    out.push((ELLIPSIS, cut_x));
+    (cut_x + ellipsis, true)
+}
+
+/// Width of a single line without allocating a glyph vector.
+pub fn measure_line(text: &str, px: f32, max_width: f32, m: &impl GlyphMetrics) -> f32 {
+    let mut total = 0.0;
+    for c in text.chars() {
+        total += m.advance(c, px);
+    }
+    if total <= max_width {
+        return total;
+    }
+    let ellipsis = m.advance(ELLIPSIS, px);
+    if ellipsis > max_width {
+        return 0.0;
+    }
     let mut x = 0.0;
-    for &(c, a) in &advances {
+    for c in text.chars() {
+        let a = m.advance(c, px);
         if x + a + ellipsis > max_width {
             break;
         }
-        glyphs.push((c, x));
         x += a;
     }
-    glyphs.push((ELLIPSIS, x));
-    LineLayout { glyphs, width: x + ellipsis, truncated: true }
+    x + ellipsis
+}
+
+pub fn layout_line(text: &str, px: f32, max_width: f32, m: &impl GlyphMetrics) -> LineLayout {
+    let mut glyphs = Vec::new();
+    let (width, truncated) = layout_line_into(text, px, max_width, m, &mut glyphs);
+    LineLayout { glyphs, width, truncated }
 }
 
 /// One line made of a start and an end that must stay whole (", page 4"): when the two
@@ -119,5 +154,26 @@ mod tests {
     fn japanese_cut() {
         let l = layout_line("設定アプリ", 12.0, 30.0, &Fixed);
         assert_eq!(chars(&l), "設定…");
+    }
+
+    #[test]
+    fn layout_line_into_reuses_buffer_and_matches_measure_line() {
+        let mut buf = Vec::new();
+        for (text, max_w) in [
+            ("hello", 100.0),
+            ("hello world", 60.0),
+            ("", 60.0),
+            ("abc", 5.0),
+            ("abc", 12.0),
+            ("設定アプリ", 30.0),
+            ("short", 50.0),
+        ] {
+            let expected = layout_line(text, 12.0, max_w, &Fixed);
+            let (w, trunc) = layout_line_into(text, 12.0, max_w, &Fixed, &mut buf);
+            assert_eq!(buf, expected.glyphs, "glyphs for {text:?} max_w={max_w}");
+            assert_eq!(w, expected.width, "width for {text:?} max_w={max_w}");
+            assert_eq!(trunc, expected.truncated, "truncated for {text:?} max_w={max_w}");
+            assert_eq!(measure_line(text, 12.0, max_w, &Fixed), expected.width, "measure_line for {text:?} max_w={max_w}");
+        }
     }
 }

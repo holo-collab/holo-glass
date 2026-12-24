@@ -11,7 +11,7 @@ use crate::fonts::{self, Weight};
 use crate::gpu::{self, Format, Gl};
 use crate::tier::GlassTier;
 use holo_glass_draw::slots::SlotPool;
-use holo_glass_draw::text::{layout_line, shorten_keeping_end};
+use holo_glass_draw::text::{layout_line_into, measure_line, shorten_keeping_end};
 use holo_glass_draw::{Rect, Rgba};
 
 /// One line of writing as drawn this frame (pixels): the words, where they start, the baseline,
@@ -253,6 +253,8 @@ pub struct Renderer {
     press_rect: Option<[f32; 4]>,
     /// Active glass quality tier (`Full`, `Lite`, or zero-pass `Fake`). Defaults to `Full`.
     pub glass_tier: GlassTier,
+    /// Reusable scratch buffer for single-line text layout (avoids per-line heap allocs).
+    line_scratch: Vec<(char, f32)>,
 }
 
 /// A finger or mouse button held on a small piece of glass: the glass lights up under it (0..1)
@@ -336,6 +338,7 @@ impl Renderer {
             press: GlassPress { scale: 1.0, ..GlassPress::default() },
             press_rect: None,
             glass_tier: GlassTier::Full,
+            line_scratch: Vec::new(),
         }
     }
 
@@ -593,7 +596,7 @@ impl Renderer {
         if FontSet::needs_shaping(s) {
             fonts.shape_line(s, px, max_w).width
         } else {
-            layout_line(s, px, max_w, fonts).width
+            measure_line(s, px, max_w, fonts)
         }
     }
 
@@ -704,8 +707,8 @@ impl Renderer {
             }
             return width;
         }
-        let line = layout_line(s, px, max_w, fonts);
-        let width = line.width + spacing_px * line.glyphs.len().saturating_sub(1) as f32;
+        let (line_w, truncated) = layout_line_into(s, px, max_w, fonts, &mut self.line_scratch);
+        let width = line_w + spacing_px * self.line_scratch.len().saturating_sub(1) as f32;
         TEXT_LOG.with(|l| {
             if let Some(v) = l.borrow_mut().as_mut() {
                 v.push(DrawnText {
@@ -715,13 +718,13 @@ impl Renderer {
                     em_px,
                     width,
                     max_w,
-                    truncated: line.truncated,
+                    truncated,
                 });
             }
         });
         // Out of time this frame and this line needs new letters: next frame.
         if self.spent_glyphs >= self.glyph_budget
-            && line.glyphs.iter().any(|&(c, _)| !self.glyph_keys.contains_key(&(GlyphKey::Char(c), size_key, weight)))
+            && self.line_scratch.iter().any(|&(c, _)| !self.glyph_keys.contains_key(&(GlyphKey::Char(c), size_key, weight)))
         {
             self.redraw = true;
             return width;
@@ -729,7 +732,8 @@ impl Renderer {
         if self.evict_pending {
             self.evict_glyphs(gl);
         }
-        for (n, &(c, gx)) in line.glyphs.iter().enumerate() {
+        let scratch = std::mem::take(&mut self.line_scratch);
+        for (n, &(c, gx)) in scratch.iter().enumerate() {
             let key = (GlyphKey::Char(c), size_key, weight);
             let frame = self.frame;
             let slot = match self.glyph_keys.get_mut(&key) {
@@ -760,7 +764,8 @@ impl Renderer {
                 batch.glyph(Rect::new(x + gx + g.left, baseline + g.top, g.w, g.h), g.uv, color);
             }
         }
-        line.width + spacing_px * line.glyphs.len().saturating_sub(1) as f32
+        self.line_scratch = scratch;
+        width
     }
 
     /// A letter's picture in the atlas. `Some(None)` is a letter with nothing to draw (a space, or
