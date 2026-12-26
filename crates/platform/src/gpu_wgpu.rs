@@ -60,7 +60,7 @@ enum Op {
         fast_bind: wgpu::BindGroup,
         round_img_bind: wgpu::BindGroup,
     },
-    Page { bind: wgpu::BindGroup, index: u32 },
+    Page { bind: wgpu::BindGroup, index: u32, opaque: bool },
     /// Clears a rectangle (whole pixels) to see-through: where the HDR video goes.
     Hole(Rect),
     /// Restricts subsequent draws to `Some(rect)` in screen pixels, or full target when `None`.
@@ -250,6 +250,7 @@ pub struct Gl {
     ui_glass_lite_pipeline: wgpu::RenderPipeline,
     ui_pipeline: wgpu::RenderPipeline,
     page_pipeline: wgpu::RenderPipeline,
+    page_opaque_pipeline: wgpu::RenderPipeline,
     mip_pipeline: wgpu::RenderPipeline,
     hole_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
@@ -259,7 +260,7 @@ pub struct Gl {
     /// Ring-buffered blur quads so writing the next frame never collides with an in-flight GPU draw.
     blur_bufs: [wgpu::Buffer; RING_SLOTS],
     smooth: wgpu::Sampler,
-    trilinear: wgpu::Sampler,
+    bilinear_mip: wgpu::Sampler,
     max_tex: u32,
     frame: RefCell<Frame>,
     ring: Cell<usize>,
@@ -1053,6 +1054,35 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const PAGE_OPAQUE_WGSL: &str = r#"
+struct Screen { size: vec2<f32>, pad: vec2<f32> };
+@group(0) @binding(0) var<uniform> screen: Screen;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1) params: vec4<f32>) -> VOut {
+    let _unused = params.x;
+    let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
+    let p = rect.xy + c * rect.zw;
+    var o: VOut;
+    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.uv = c;
+    return o;
+}
+
+@fragment
+fn fs(v: VOut) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, samp, v.uv);
+    return vec4<f32>(c.rgb * c.a, 1.0);
+}
+"#;
+
 /// One direction of the frosted glass blur: 9-tap Gaussian clamped inside the region.
 /// Bounds and tap step are precomputed per quad in VS.
 const BLUR_WGSL: &str = r#"
@@ -1337,6 +1367,10 @@ impl Gl {
             &device, PAGE_WGSL, &[Some(&screen_layout), Some(&page_layout)], &vec4_attrs(2),
             std::mem::size_of::<PageInstance>() as u64, format, blend, true,
         );
+        let page_opaque_pipeline = pipeline(
+            &device, PAGE_OPAQUE_WGSL, &[Some(&screen_layout), Some(&page_layout)], &vec4_attrs(2),
+            std::mem::size_of::<PageInstance>() as u64, format, None, true,
+        );
         let hole_pipeline = pipeline(&device, HOLE_WGSL, &[], &[], 0, format, None, false);
         let mip_pipeline = pipeline(&device, MIP_WGSL, &[Some(&page_layout)], &[], 0, wgpu::TextureFormat::Rgba8Unorm, None, false);
         let blur_pipeline = pipeline(
@@ -1355,12 +1389,12 @@ impl Gl {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let trilinear = device.create_sampler(&wgpu::SamplerDescriptor {
+        let bilinear_mip = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: clamp,
             address_mode_v: clamp,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let frost = frost_targets(&device, &page_layout, &ui_glass_layout, &smooth, format, (1, 1), (1, 1));
@@ -1393,6 +1427,7 @@ impl Gl {
             ui_glass_lite_pipeline,
             ui_pipeline,
             page_pipeline,
+            page_opaque_pipeline,
             mip_pipeline,
             hole_pipeline,
             blur_pipeline,
@@ -1401,7 +1436,7 @@ impl Gl {
             frost: RefCell::new(frost),
             blur_bufs,
             smooth,
-            trilinear,
+            bilinear_mip,
             max_tex,
             frame: RefCell::default(),
             ring: Cell::new(0),
@@ -1448,9 +1483,15 @@ impl Gl {
         Some(self)
     }
 
-    /// Forget what was drawn last frame.
+    /// Forget what was drawn last frame while keeping Vec capacities hot across 120 Hz frames.
     pub fn begin_frame(&self) {
-        *self.frame.borrow_mut() = Frame::default();
+        let mut f = self.frame.borrow_mut();
+        f.ops.clear();
+        f.ui.clear();
+        f.pages.clear();
+        f.glyph_size = (0, 0);
+        f.clear_color = None;
+        f.captures = 0;
     }
 
     /// A vertex buffer holding [bytes], reused while it is big enough.
@@ -1623,7 +1664,7 @@ impl Gl {
                                     culled.push(Op::Ui { slot: *s, first: start_i, count: n });
                                 }
                             }
-                            Op::Page { bind, index } => culled.push(Op::Page { bind: bind.clone(), index: *index }),
+                            Op::Page { bind, index, opaque } => culled.push(Op::Page { bind: bind.clone(), index: *index, opaque: *opaque }),
                             Op::Retained { buf, ranges, screen_bind, fast_bind, round_img_bind } => {
                                 culled.push(Op::Retained {
                                     buf: buf.clone(),
@@ -1678,6 +1719,7 @@ impl Gl {
     fn play(&self, pass: &mut wgpu::RenderPass<'_>, ops: &[Op], ui: Option<&wgpu::Buffer>, pages: Option<&wgpu::Buffer>, size: (u32, u32), replay: bool, skip_bg_inst: Option<u32>) {
         let frost = self.frost.borrow();
         let mut ui_bound = false;
+        let mut page_bound: Option<bool> = None;
         for (idx, op) in ops.iter().enumerate() {
             match (op, ui, pages) {
                 (Op::UiFast { bind, first, count }, Some(buf), _) => {
@@ -1695,6 +1737,7 @@ impl Gl {
                     if !ui_bound {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         ui_bound = true;
+                        page_bound = None;
                     }
                     pass.draw(0..4, f..f + cnt);
                 }
@@ -1704,6 +1747,7 @@ impl Gl {
                     if !ui_bound {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         ui_bound = true;
+                        page_bound = None;
                     }
                     pass.draw(0..4, *first..first + count);
                 }
@@ -1712,6 +1756,7 @@ impl Gl {
                     if !ui_bound {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         ui_bound = true;
+                        page_bound = None;
                     }
                     pass.draw(0..4, *first..first + count);
                 }
@@ -1722,6 +1767,7 @@ impl Gl {
                     if !ui_bound {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         ui_bound = true;
+                        page_bound = None;
                     }
                     pass.draw(0..4, *first..first + count);
                 }
@@ -1730,6 +1776,7 @@ impl Gl {
                     if !ui_bound {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         ui_bound = true;
+                        page_bound = None;
                     }
                     pass.draw(0..4, *first..first + count);
                 }
@@ -1740,6 +1787,7 @@ impl Gl {
                     if !ui_bound {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         ui_bound = true;
+                        page_bound = None;
                     }
                     pass.draw(0..4, *first..first + count);
                 }
@@ -1752,6 +1800,7 @@ impl Gl {
                     if !ui_bound {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         ui_bound = true;
+                        page_bound = None;
                     }
                     pass.draw(0..4, *first..first + count);
                 }
@@ -1780,12 +1829,18 @@ impl Gl {
                     }
                     pass.set_bind_group(0, &self.screen_bind, &[]);
                     ui_bound = false;
+                    page_bound = None;
                 }
-                (Op::Page { bind, index }, _, Some(buf)) => {
-                    pass.set_pipeline(&self.page_pipeline);
+                (Op::Page { bind, index, opaque }, _, Some(buf)) => {
+                    if page_bound != Some(*opaque) {
+                        pass.set_pipeline(if *opaque { &self.page_opaque_pipeline } else { &self.page_pipeline });
+                        if page_bound.is_none() {
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                        }
+                        ui_bound = false;
+                        page_bound = Some(*opaque);
+                    }
                     pass.set_bind_group(1, bind, &[]);
-                    pass.set_vertex_buffer(0, buf.slice(..));
-                    ui_bound = false;
                     pass.draw(0..4, *index..index + 1);
                 }
                 (Op::Scissor(rect), _, _) if !replay => {
@@ -1812,6 +1867,7 @@ impl Gl {
                         pass.set_scissor_rect(0, 0, size.0, size.1);
                         pass.set_bind_group(0, &self.screen_bind, &[]);
                         ui_bound = false;
+                        page_bound = None;
                     }
                 }
                 _ => {}
@@ -2401,12 +2457,22 @@ pub struct PageTile {
     tex: Option<wgpu::Texture>,
 }
 
-/// Uploads `rows` rows of tightly packed RGBA, `w` wide, and makes its smaller copies.
+/// Uploads `rows` rows of tightly packed RGBA, `w` wide.
+/// Phone/webtoon-width pages (`w <= 1440`) are displayed near 1:1 scale so they skip mipmap
+/// generation completely (0 extra Vulkan render passes, 0 extra queue submits, -25% VRAM, 2x less
+/// texture bandwidth via 4-tap bilinear instead of 8-tap trilinear). Oversized scans (`w > 1440`)
+/// generate up to 3 mip levels with linear-mipmap-nearest (4 taps).
 pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
-    // Cap mipmap depth so uploading a new manga page does not submit 10+ tiny downscale passes
-    // (32x32 -> 1x1) on weak mobile GPUs; 4 levels covers down to 1/8 scale, 6 down to 1/32.
-    let max_levels = if gl.glass_tier.get() == GlassTier::Full { 6 } else { 4 };
-    let levels = (32 - w.max(rows).max(1).leading_zeros()).min(max_levels);
+    let levels = if w <= 1440 || gl.glass_tier.get() == GlassTier::Lite {
+        1
+    } else {
+        (32 - w.max(rows).max(1).leading_zeros()).min(3)
+    };
+    let usage = if levels > 1 {
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT
+    } else {
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+    };
     let tex = gl.device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w, height: rows, depth_or_array_layers: 1 },
@@ -2414,7 +2480,7 @@ pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage,
         view_formats: &[],
     });
     gl.queue.write_texture(
@@ -2423,45 +2489,48 @@ pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(rows) },
         wgpu::Extent3d { width: w, height: rows, depth_or_array_layers: 1 },
     );
-    let level = |n: u32| {
-        tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: n, mip_level_count: Some(1), ..Default::default() })
-    };
-    let mut enc = gl.device.create_command_encoder(&Default::default());
-    for n in 1..levels {
-        let (src, dst) = (level(n - 1), level(n));
-        let bind = gl.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &gl.mip_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&gl.smooth) },
-            ],
-        });
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &dst,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&gl.mip_pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.draw(0..3, 0..1);
+    if levels > 1 {
+        let level = |n: u32| {
+            tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: n, mip_level_count: Some(1), ..Default::default() })
+        };
+        let mut enc = gl.device.create_command_encoder(&Default::default());
+        for n in 1..levels {
+            let (src, dst) = (level(n - 1), level(n));
+            let bind = gl.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &gl.mip_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&gl.smooth) },
+                ],
+            });
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&gl.mip_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gl.queue.submit([enc.finish()]);
     }
-    gl.queue.submit([enc.finish()]);
     let view = tex.create_view(&Default::default());
+    let samp = if levels > 1 { &gl.bilinear_mip } else { &gl.smooth };
     let bind = gl.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &gl.page_layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&gl.trilinear) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(samp) },
         ],
     });
     PageTile { bind, tex: None }
@@ -2542,10 +2611,12 @@ impl PageDraw {
 
     pub fn draw(&mut self, gl: &Gl, _screen: (u32, u32), tiles: &[(&PageTile, Rect)], alpha: f32) {
         let mut frame = gl.frame.borrow_mut();
+        let a = alpha.clamp(0.0, 1.0);
+        let opaque = a >= 0.999;
         for (tile, r) in tiles {
             let index = frame.pages.len() as u32;
-            frame.pages.push([r.x, r.y, r.w, r.h, alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0]);
-            frame.ops.push(Op::Page { bind: tile.bind.clone(), index });
+            frame.pages.push([r.x, r.y, r.w, r.h, a, 0.0, 0.0, 0.0]);
+            frame.ops.push(Op::Page { bind: tile.bind.clone(), index, opaque });
         }
     }
 }

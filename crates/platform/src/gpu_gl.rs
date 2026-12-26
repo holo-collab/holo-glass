@@ -1725,15 +1725,17 @@ fn yuv_matrix_uniforms(color_space: u8, full_range: bool) -> ((f32, f32), (f32, 
 }
 
 /// Uploads `rows` rows of tightly packed RGBA, `w` wide.
+/// Phone/webtoon-width pages (`w <= 1440`) skip `glGenerateMipmap` (0 stalls, -25% VRAM, 4-tap
+/// bilinear); oversized scans use `LINEAR_MIPMAP_NEAREST` (4 taps instead of 8 trilinear taps).
 pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
-    let mip = gl.glass_tier() != GlassTier::Lite;
+    let mip = w > 1440 && gl.glass_tier() != GlassTier::Lite;
     unsafe {
         let tex = gl.create_texture().expect("page tex");
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         gl.tex_parameter_i32(
             glow::TEXTURE_2D,
             glow::TEXTURE_MIN_FILTER,
-            if mip { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR } as i32,
+            if mip { glow::LINEAR_MIPMAP_NEAREST } else { glow::LINEAR } as i32,
         );
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
