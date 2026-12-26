@@ -223,6 +223,8 @@ struct Frame {
     glyph_size: (u32, u32),
     /// Optional explicit clear color for `LoadOp::Clear` (e.g. from `RetainedUi::draw_retained`).
     clear_color: Option<wgpu::Color>,
+    /// True when the caller guarantees opaque geometry covers the whole target (`LoadOp::DontCare`).
+    discard_color: bool,
     /// How many captures were queued this frame (a header wash and the glass over it take one
     /// each; no more are kept).
     captures: usize,
@@ -263,6 +265,9 @@ pub struct Gl {
     bilinear_mip: wgpu::Sampler,
     max_tex: u32,
     frame: RefCell<Frame>,
+    /// Reusable scratch storage for glass capture replay culling (avoids per-frame heap allocs at 120 Hz).
+    scratch_ui: RefCell<Vec<Instance>>,
+    scratch_replays: RefCell<Vec<Vec<Vec<Op>>>>,
     ring: Cell<usize>,
     ui_bufs: [RefCell<Option<wgpu::Buffer>>; RING_SLOTS],
     page_bufs: [RefCell<Option<wgpu::Buffer>>; RING_SLOTS],
@@ -1439,6 +1444,8 @@ impl Gl {
             bilinear_mip,
             max_tex,
             frame: RefCell::default(),
+            scratch_ui: RefCell::default(),
+            scratch_replays: RefCell::default(),
             ring: Cell::new(0),
             ui_bufs: std::array::from_fn(|_| RefCell::new(None)),
             page_bufs: std::array::from_fn(|_| RefCell::new(None)),
@@ -1483,6 +1490,14 @@ impl Gl {
         Some(self)
     }
 
+    /// Shrinks offscreen glass/blur scratch targets back to 1×1 to release GPU memory when backgrounded.
+    pub fn clear_frost_targets(&self) {
+        let mut f = self.frost.borrow_mut();
+        if f.size != (1, 1) || f.screen != (1, 1) || f.slots.len() > 1 {
+            *f = frost_targets(&self.device, &self.page_layout, &self.ui_glass_layout, &self.smooth, self.format, (1, 1), (1, 1));
+        }
+    }
+
     /// Forget what was drawn last frame while keeping Vec capacities hot across 120 Hz frames.
     pub fn begin_frame(&self) {
         let mut f = self.frame.borrow_mut();
@@ -1491,6 +1506,7 @@ impl Gl {
         f.pages.clear();
         f.glyph_size = (0, 0);
         f.clear_color = None;
+        f.discard_color = false;
         f.captures = 0;
     }
 
@@ -1552,9 +1568,15 @@ impl Gl {
         }
 
         // When frosted/real glass captures are active, pre-cull replay instances per capture region
-        // and batch all blur quads into a single buffer upload per frame.
-        let mut all_ui: Vec<Instance> = Vec::new();
-        let mut capture_replays: Vec<Vec<Vec<Op>>> = Vec::new();
+        // and batch all blur quads into a single buffer upload per frame (reusing scratch Vecs).
+        let mut all_ui = self.scratch_ui.borrow_mut();
+        all_ui.clear();
+        let mut capture_replays = self.scratch_replays.borrow_mut();
+        for per in capture_replays.iter_mut() {
+            for ops in per.iter_mut() {
+                ops.clear();
+            }
+        }
         if frame.captures > 0 {
             let mut quads = [[0.0f32; 8]; CAPTURES * 2 * MAX_REGIONS];
             let (qw, qh) = self.frost.borrow().size;
@@ -1566,12 +1588,19 @@ impl Gl {
                 let Op::Capture(c) = op else { continue };
                 let regions = &c.regions[..c.count];
                 let base_q = slot * 2 * MAX_REGIONS;
-                let mut per_region: Vec<Vec<Op>> = Vec::with_capacity(regions.len());
+                if capture_replays.len() <= slot {
+                    capture_replays.resize_with(slot + 1, Vec::new);
+                }
+                let per_region = &mut capture_replays[slot];
+                if per_region.len() < regions.len() {
+                    per_region.resize_with(regions.len(), Vec::new);
+                }
                 for (i, r) in regions.iter().enumerate() {
                     quads[base_q + i] = [r[0], r[1], r[2], r[3], c.step, 0.0, dims.0, dims.1];
                     quads[base_q + MAX_REGIONS + i] = [r[0], r[1], r[2], r[3], 0.0, c.step, dims.0, dims.1];
                     let single = &regions[i..i + 1];
-                    let mut culled = Vec::new();
+                    let culled = &mut per_region[i];
+                    culled.clear();
                     for (op_i, bop) in frame.ops[..at].iter().enumerate() {
                         match bop {
                             Op::UiFast { bind, first, count } => {
@@ -1677,9 +1706,7 @@ impl Gl {
                             Op::Scissor(_) | Op::Hole(_) | Op::Capture(_) => {}
                         }
                     }
-                    per_region.push(culled);
                 }
-                capture_replays.push(per_region);
                 slot += 1;
             }
             if slot > 0 {
@@ -1706,7 +1733,12 @@ impl Gl {
             }
         }
         {
-            let mut pass = begin_pass(&mut enc, target, wgpu::LoadOp::Clear(clear_color));
+            let load_op = if frame.discard_color && skip_bg_inst.is_none() && frame.clear_color.is_none() {
+                wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+            } else {
+                wgpu::LoadOp::Clear(clear_color)
+            };
+            let mut pass = begin_pass(&mut enc, target, load_op);
             pass.set_bind_group(0, &self.screen_bind, &[]);
             self.play(&mut pass, &frame.ops, ui.as_ref(), pages.as_ref(), size, false, skip_bg_inst);
         }
@@ -2440,9 +2472,11 @@ pub fn clear(gl: &Gl, _screen: (i32, i32)) {
     gl.begin_frame();
 }
 
-/// Discards previous color-buffer contents (on wgpu, `begin_frame` already uses `LoadOp::Clear`).
+/// Discards previous color-buffer contents using `LoadOp::DontCare` (`MTLLoadActionDontCare`
+/// / `VK_ATTACHMENT_LOAD_OP_DONT_CARE`) when opaque geometry covers 100% of the screen.
 pub fn discard_color(gl: &Gl, _screen: (i32, i32)) {
     gl.begin_frame();
+    gl.frame.borrow_mut().discard_color = true;
 }
 
 /// The largest texture side the chip takes (at least 2048).
@@ -2510,7 +2544,10 @@ pub fn page_tile(gl: &Gl, w: u32, rows: u32, rgba: &[u8]) -> PageTile {
                     view: &dst,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
