@@ -1289,10 +1289,13 @@ pub async fn adapter(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'
         })
         .await
         .map_err(|e| format!("no graphics chip found: {e}"))?;
+    // Request optional 16-bit normalized texture formats (R16Unorm / Rg16Unorm) when supported so
+    // 10-bit P010 HDR/anime video uses single-tap hardware bilinear filtering instead of 4-tap u16 shader math.
+    let required_features = adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: None,
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             experimental_features: Default::default(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,

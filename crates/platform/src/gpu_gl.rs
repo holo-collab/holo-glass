@@ -1929,10 +1929,15 @@ impl PageDraw {
 
     /// Draws an 8-bit planar YUV (`NV12` / `I420`) video frame on the GPU with zero CPU conversion.
     pub fn draw_yuv(&mut self, gl: &Gl, screen: (u32, u32), tile: &YuvTile, r: Rect, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
         let ((cy, y_off), (rv, gu, gv, bu)) = yuv_matrix_uniforms(tile.color_space, tile.full_range);
         unsafe {
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            if a >= 0.999 {
+                gl.disable(glow::BLEND);
+            } else {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
             gl.use_program(Some(self.yuv_prog));
             gl.bind_vertex_array(Some(self.vao));
             gl.active_texture(glow::TEXTURE0);
@@ -1949,7 +1954,7 @@ impl PageDraw {
             gl.uniform_4_f32(self.yuv_u_rgb_coeff.as_ref(), rv, gu, gv, bu);
             gl.uniform_2_f32(self.yuv_u_screen.as_ref(), screen.0 as f32, screen.1 as f32);
             gl.uniform_4_f32(self.yuv_u_rect.as_ref(), r.x, r.y, r.w, r.h);
-            gl.uniform_1_f32(self.yuv_u_alpha.as_ref(), alpha.clamp(0.0, 1.0));
+            gl.uniform_1_f32(self.yuv_u_alpha.as_ref(), a);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE1);
@@ -1958,6 +1963,10 @@ impl PageDraw {
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_vertex_array(None);
             gl.use_program(None);
+            if a >= 0.999 {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
         }
     }
 }
