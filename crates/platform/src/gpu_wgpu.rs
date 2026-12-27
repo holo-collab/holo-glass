@@ -2475,6 +2475,13 @@ pub fn clear(gl: &Gl, _screen: (i32, i32)) {
     gl.begin_frame();
 }
 
+/// Fills the whole screen with transparent black (`rgba(0,0,0,0)`) so a native hardware
+/// video layer underneath (Android `SurfaceView` / iOS `AVSampleBufferDisplayLayer`) shows through.
+pub fn clear_transparent(gl: &Gl, _screen: (i32, i32)) {
+    gl.begin_frame();
+    gl.frame.borrow_mut().clear_color = Some(wgpu::Color::TRANSPARENT);
+}
+
 /// Discards previous color-buffer contents using `LoadOp::DontCare` (`MTLLoadActionDontCare`
 /// / `VK_ATTACHMENT_LOAD_OP_DONT_CARE`) when opaque geometry covers 100% of the screen.
 pub fn discard_color(gl: &Gl, _screen: (i32, i32)) {

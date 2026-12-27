@@ -237,6 +237,13 @@ pub fn clear(gl: &Gl, screen: (i32, i32)) {
     }
 }
 
+pub fn clear_transparent(gl: &Gl, screen: (i32, i32)) {
+    match gl {
+        Gl::Wgpu(g) => gpu_wgpu::clear_transparent(g, screen),
+        Gl::Gl(g) => gpu_gl::clear_transparent(g, screen),
+    }
+}
+
 pub fn discard_color(gl: &Gl, screen: (i32, i32)) {
     match gl {
         Gl::Wgpu(g) => gpu_wgpu::discard_color(g, screen),

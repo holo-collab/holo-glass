@@ -1580,6 +1580,16 @@ pub fn clear(gl: &Gl, screen: (i32, i32)) {
     }
 }
 
+/// Fills the whole screen with transparent black (`rgba(0,0,0,0)`) so a native hardware
+/// video layer underneath (Android `SurfaceView`) shows through.
+pub fn clear_transparent(gl: &Gl, screen: (i32, i32)) {
+    unsafe {
+        gl.viewport(0, 0, screen.0, screen.1);
+        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+}
+
 /// Invalidates the default framebuffer's color attachment so TBDR GPUs (Adreno/Mali) skip
 /// loading the previous frame from RAM into GMEM when the frame will overwrite every pixel.
 pub fn discard_color(gl: &Gl, screen: (i32, i32)) {
