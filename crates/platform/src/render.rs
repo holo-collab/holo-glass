@@ -1199,8 +1199,8 @@ impl Renderer {
                 flush(&mut self.pass, &items[cur..cur + rel_k], &mut drawn_any);
                 cur += rel_k;
                 let end = cur + 1;
-                let regions = glass_strips(&items[cur..end], screen);
-                self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
+                let r = items[cur].rect;
+                self.pass.capture_overlay(gl, screen, Rect::new(r[0], r[1], r[2], r[3]));
                 flush(&mut self.pass, &items[cur..end], &mut drawn_any);
                 cur = end;
             }
@@ -1223,8 +1223,8 @@ impl Renderer {
                 cur += rel_k;
                 if allow_overlay_recapture && is_overlay_lens(&items[cur]) {
                     let end = cur + 1;
-                    let regions = glass_strips(&items[cur..end], screen);
-                    self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
+                    let r = items[cur].rect;
+                    self.pass.capture_overlay(gl, screen, Rect::new(r[0], r[1], r[2], r[3]));
                     flush(&mut self.pass, &items[cur..end], &mut drawn_any);
                     cur = end;
                     continue;
@@ -1406,7 +1406,7 @@ fn rewrite_fake_glass(items: &[holo_glass_draw::batch::Instance]) -> Option<Vec<
             let mat = it.uv[1].clamp(0.0, 1.0);
             if overlay {
                 let vis = it.uv[2].clamp(0.0, 1.0);
-                let a = (0.16 * mat * vis).clamp(0.0, 0.24);
+                let a = (0.10 * mat * vis).clamp(0.0, 0.14);
                 it.color[3] = a;
                 it.uv[2] = 0.0;
                 it.params[2] = 0.0;

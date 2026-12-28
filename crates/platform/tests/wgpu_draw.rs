@@ -304,3 +304,40 @@ fn tab_lens_overlay_preserves_icon_across_all_tiers_and_retained_capture() {
         );
     }
 }
+
+#[test]
+fn tab_lens_overlay_captures_at_1to1_native_resolution_on_large_screens() {
+    let Some(gl) = Gl::headless() else { return };
+    let cfg = holo_glass_platform::render::RendererConfig { image_atlas: (64, 64), image_atlas_max_h: 64, glyph_atlas: (64, 64) };
+    let mut r = holo_glass_platform::render::Renderer::new(&gl, cfg);
+    // 1206x1206 triggers grab_div=4 on the normal frosted grab buffer; overlay MUST still capture 1:1.
+    let scr = (1206i32, 1206i32);
+    let bar = Rect::new(40.0, 1020.0, 1126.0, 140.0);
+    let lens = Rect::new(460.0, 1004.0, 286.0, 172.0);
+    r.glass_tier = holo_glass_platform::GlassTier::Full;
+    r.begin_frame();
+    let mut b = Batch::new();
+    b.rect(Rect::new(0.0, 0.0, scr.0 as f32, scr.1 as f32), Rgba::hex(0x000000), 0.0);
+    b.glass_frosted(bar, 70.0, holo_glass_draw::glass::tint(true), true, 3.0, holo_glass_draw::glass::Live::default(), 0.0);
+    // Thin crisp 4px white vertical bar + 4px dark gap alternating across the center of the lens.
+    for k in -4..=4i32 {
+        let x = 603.0 + (k as f32) * 8.0 - 2.0;
+        b.rect(Rect::new(x, 1060.0, 4.0, 60.0), Rgba::hex(0xFFFFFF), 0.0);
+    }
+    b.glass_tab_overlay(lens, 86.0, [0.16, 0.18, 0.22, 0.05], true, 3.0, 1.0, 1.0, 1.0);
+    r.draw(&gl, &b, scr);
+    let px = gl.capture((scr.0 as u32, scr.1 as u32));
+    // Measure horizontal luminance swing across the center row (y = 1090).
+    let mut lo = 255u8;
+    let mut hi = 0u8;
+    for x in 575..631usize {
+        let i = (1090 * scr.0 as usize + x) * 4;
+        let l = px[i].max(px[i + 1]).max(px[i + 2]);
+        lo = lo.min(l);
+        hi = hi.max(l);
+    }
+    assert!(
+        hi.saturating_sub(lo) > 150,
+        "1:1 droplet capture must preserve sharp alternating 4px stripes (lo={lo}, hi={hi})"
+    );
+}

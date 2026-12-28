@@ -224,6 +224,14 @@ impl UiPass {
             _ => panic!("mismatched UiPass/Gl backend"),
         }
     }
+
+    pub fn capture_overlay(&mut self, gl: &Gl, screen: (i32, i32), region: Rect) {
+        match (self, gl) {
+            (Self::Wgpu(p), Gl::Wgpu(g)) => p.capture_overlay(g, screen, region),
+            (Self::Gl(p), Gl::Gl(g)) => p.capture_overlay(g, screen, region),
+            _ => panic!("mismatched UiPass/Gl backend"),
+        }
+    }
 }
 
 pub fn set_glass_tier(gl: &Gl, tier: GlassTier) {

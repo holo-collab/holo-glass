@@ -558,12 +558,12 @@ void main() {
         float vis = smoothstep(0.0, 0.12, m_amt) * v_live.z;
         vec2 n = sd_round_rect_grad(v_p, half_size, rad);
         float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
-        float outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
-        float spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0));
-        float rim_mul = (dark ? 0.88 : 0.72) * m_amt;
+        float outer_rim = pow(1.0 - clamp(-d / (2.4 * dens), 0.0, 1.0), 3.0);
+        float spec = outer_rim * (0.14 + 0.56 * max(lit, 0.0) + 0.34 * max(-lit, 0.0));
+        float rim_mul = (dark ? 0.96 : 0.78) * m_amt;
         float v_pos = clamp(0.5 - v_p.y / max(v_size.y, 1.0), 0.0, 1.0);
-        float sheen = (dark ? 0.068 : 0.032) * v_pos * v_pos * m_amt;
-        float fill_a = clamp(v_color.a * m_amt, 0.0, 0.24);
+        float sheen = (dark ? 0.050 : 0.028) * v_pos * v_pos * m_amt;
+        float fill_a = clamp(max(v_color.a, 0.08) * m_amt, 0.0, 0.14);
         float add = clamp(spec * rim_mul + sheen, 0.0, 1.0);
         vec3 rgb = clamp(v_color.rgb * fill_a + vec3(add), 0.0, 1.0);
         float a_out = clamp(fill_a + add, 0.0, 1.0);
@@ -628,6 +628,7 @@ flat in vec4 v_extra;
 flat in vec2 v_size;
 flat in vec4 v_live;
 uniform vec2 u_inv_screen;
+uniform vec4 u_grab_xform;
 uniform mediump sampler2D u_backdrop;
 uniform mediump sampler2D u_grab;
 out mediump vec4 o;
@@ -692,31 +693,35 @@ void main() {
     vec2 n = (overlay || t < 1.0 || rim > 0.0001) ? sd_round_rect_grad(v_p, half_size, rad) : vec2(0.0, 1.0);
     if (overlay) {
         float m_amt = clamp(mat_, 0.0, 1.0);
-        float ov_bevel = min(10.5 * dens, min(half_size.x, half_size.y) * 0.45);
+        float ov_bevel = min(15.5 * dens, min(half_size.x, half_size.y) * 0.56);
         float ov_t = clamp(-d / ov_bevel, 0.0, 1.0);
-        float ov_hh = sqrt(2.0 * ov_t - ov_t * ov_t);
-        float ov_bend = (1.0 - ov_hh) * (1.0 - ov_hh);
-        vec2 mag = v_p * (0.072 * m_amt * (1.0 - 0.25 * ov_bend));
-        vec2 refr = n * (ov_bend * 10.5 * thick * m_amt * dens);
+        float ov_hh = sqrt(max(2.0 * ov_t - ov_t * ov_t, 0.0));
+        float ov_edge = 1.0 - ov_hh;
+        float ov_bend = ov_edge * ov_edge;
+        float ov_steep = ov_bend * (0.55 + 0.45 * (1.0 - ov_t));
+        vec2 mag = v_p * (0.115 * m_amt * (1.0 - 0.35 * ov_bend));
+        vec2 refr = n * (ov_steep * 17.5 * thick * m_amt * dens);
         vec2 sample_top = v_scr - mag - refr;
-        vec2 at = vec2(sample_top.x * u_inv_screen.x, 1.0 - sample_top.y * u_inv_screen.y);
-        vec2 disp = vec2(n.x, -n.y) * (ov_bend * 2.8 * thick * m_amt * dens) * u_inv_screen;
-        mediump vec3 sharp = vec3(
-            texture(u_grab, at + disp).r,
+        vec2 at = (sample_top - u_grab_xform.xy) * u_grab_xform.zw;
+        vec2 disp_px = n * (ov_steep * 4.5 * thick * m_amt * dens);
+        vec2 disp = disp_px * u_grab_xform.zw;
+        mediump vec3 og = vec3(
+            texture(u_grab, at + disp * 0.85).r,
             texture(u_grab, at).g,
-            texture(u_grab, at - disp).b
+            texture(u_grab, at - disp * 1.15).b
         );
-        mediump vec3 soft = texture(u_backdrop, at).rgb;
-        mediump vec3 og = mix(sharp, soft, 0.02 + 0.04 * ov_bend);
-        og = sat(og, 1.12);
+        og = sat(og, 1.16);
         og = mix(og, v_color.rgb, v_color.a * m_amt);
+        og *= 1.0 - (dark ? 0.14 : 0.06) * ov_bend * (1.0 - ov_t) * m_amt;
         float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
-        float outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
-        float shoulder = pow(1.0 - ov_t, 3.5);
-        float spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0))
-                   + shoulder * (0.04 + 0.08 * max(lit, 0.0));
-        float rim_mul = (dark ? 0.88 : 0.72) * m_amt;
-        og = clamp(og + vec3(spec * rim_mul), 0.0, 1.0);
+        float outer_rim = pow(1.0 - clamp(-d / (2.4 * dens), 0.0, 1.0), 3.0);
+        float shoulder = pow(1.0 - ov_t, 4.2);
+        float spec = outer_rim * (0.14 + 0.56 * max(lit, 0.0) + 0.34 * max(-lit, 0.0))
+                   + shoulder * (0.04 + 0.11 * max(lit, 0.0) + 0.05 * max(-lit, 0.0));
+        float v_pos = clamp(0.5 - v_p.y / max(v_size.y, 1.0), 0.0, 1.0);
+        float dome = (dark ? 0.045 : 0.025) * v_pos * v_pos * (1.0 - 0.5 * ov_bend);
+        float rim_mul = (dark ? 0.96 : 0.78) * m_amt;
+        og = clamp(og + vec3(spec * rim_mul + dome * m_amt), 0.0, 1.0);
         float vis = smoothstep(0.0, 0.12, m_amt) * v_live.z;
         o = vec4(og, 1.0) * (inside * vis * body);
         return;
@@ -843,6 +848,7 @@ enum UiBucket {
     GlassFlat,
     GlassLite,
     GlassFull,
+    GlassOverlay,
 }
 
 #[inline]
@@ -853,6 +859,8 @@ fn ui_bucket(inst: &Instance, tier: GlassTier) -> UiBucket {
             UiBucket::GlassFlat
         } else if tier == GlassTier::Lite {
             UiBucket::GlassLite
+        } else if inst.params[2] > 2.5 {
+            UiBucket::GlassOverlay
         } else {
             UiBucket::GlassFull
         }
@@ -872,6 +880,12 @@ fn ui_bucket(inst: &Instance, tier: GlassTier) -> UiBucket {
 struct Target {
     tex: glow::Texture,
     fbo: glow::Framebuffer,
+}
+
+struct OverlayTarget {
+    target: Target,
+    size: (i32, i32),
+    xform: [f32; 4],
 }
 
 struct Frost {
@@ -936,6 +950,7 @@ pub struct UiPass {
     glass_full_u_screen: Option<glow::UniformLocation>,
     glass_full_u_offset: Option<glow::UniformLocation>,
     glass_full_u_inv_screen: Option<glow::UniformLocation>,
+    glass_full_u_grab_xform: Option<glow::UniformLocation>,
 
     blur_full: BlurProg,
     blur_lite: BlurProg,
@@ -949,6 +964,7 @@ pub struct UiPass {
 
     scratch: Vec<Instance>,
     frost: Option<Frost>,
+    overlay: Option<OverlayTarget>,
 }
 
 impl UiPass {
@@ -1043,6 +1059,7 @@ impl UiPass {
                 glass_full_u_screen: gl.get_uniform_location(glass_full_prog, "u_screen"),
                 glass_full_u_offset: gl.get_uniform_location(glass_full_prog, "u_offset"),
                 glass_full_u_inv_screen: gl.get_uniform_location(glass_full_prog, "u_inv_screen"),
+                glass_full_u_grab_xform: gl.get_uniform_location(glass_full_prog, "u_grab_xform"),
                 glass_full_prog,
                 blur_full,
                 blur_lite,
@@ -1054,6 +1071,7 @@ impl UiPass {
                 ring: 0,
                 scratch: Vec::with_capacity(512),
                 frost: None,
+                overlay: None,
             }
         }
     }
@@ -1176,6 +1194,57 @@ impl UiPass {
                 }
             }
             gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, sw, sh);
+        }
+    }
+
+    /// 1:1 native-resolution local sharp capture for a lifted Liquid Glass overlay droplet:
+    /// single `glBlitFramebuffer` of the tiny padded droplet strip directly from FBO 0 (zero blur
+    /// passes, ~0.4 MB lazy FBO) so icons and text stay pixel-crisp under magnification.
+    pub fn capture_overlay(&mut self, gl: &Gl, screen: (i32, i32), region: Rect) {
+        if gl.glass_tier() != GlassTier::Full {
+            return;
+        }
+        let (sw, sh) = (screen.0.max(1), screen.1.max(1));
+        let pad = (region.h * 0.45).max(48.0);
+        let x0 = (region.x - pad).floor().max(0.0) as i32;
+        let y0 = (region.y - pad).floor().max(0.0) as i32;
+        let x1 = (region.x + region.w + pad).ceil().min(sw as f32) as i32;
+        let y1 = (region.y + region.h + pad).ceil().min(sh as f32) as i32;
+        let w = (x1 - x0).max(1);
+        let h = (y1 - y0).max(1);
+        let tw = (((w + 63) / 64) * 64).min(sw).max(w);
+        let th = (((h + 63) / 64) * 64).min(sh).max(h);
+        let need_alloc = self.overlay.as_ref().is_none_or(|o| o.size.0 < tw || o.size.1 < th);
+        if need_alloc {
+            if let Some(old) = self.overlay.take() {
+                unsafe {
+                    gl.delete_framebuffer(old.target.fbo);
+                    gl.delete_texture(old.target.tex);
+                }
+            }
+            self.overlay = Some(OverlayTarget {
+                target: Self::target(gl, (tw, th)),
+                size: (tw, th),
+                xform: [0.0, sh as f32, 1.0 / sw as f32, -1.0 / sh as f32],
+            });
+        }
+        let Some(ov) = self.overlay.as_mut() else { return };
+        let (ow, oh) = (ov.size.0.min(sw), ov.size.1.min(sh));
+        let sx0 = x0.min(sw - ow).max(0);
+        let sy0_top = y0.min(sh - oh).max(0);
+        let sx1 = sx0 + ow;
+        let sy1_top = sy0_top + oh;
+        let gl_y0 = sh - sy1_top;
+        let gl_y1 = sh - sy0_top;
+        ov.xform = [sx0 as f32, sy1_top as f32, 1.0 / ov.size.0 as f32, -1.0 / ov.size.1 as f32];
+        unsafe {
+            gl.disable(glow::BLEND);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(ov.target.fbo));
+            gl.blit_framebuffer(sx0, gl_y0, sx1, gl_y1, 0, 0, ow, oh, glow::COLOR_BUFFER_BIT, glow::NEAREST);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, sw, sh);
         }
@@ -1340,11 +1409,36 @@ impl UiPass {
                     }
                     UiBucket::GlassFull => {
                         gl.use_program(Some(self.glass_full_prog));
+                        if let Some(g) = self.frost.as_ref().and_then(|f| f.grab.as_ref()) {
+                            gl.active_texture(glow::TEXTURE3);
+                            gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
+                        }
                         if !glass_full_set {
                             gl.uniform_2_f32(self.glass_full_u_screen.as_ref(), swf, shf);
                             gl.uniform_2_f32(self.glass_full_u_offset.as_ref(), 0.0, 0.0);
                             gl.uniform_2_f32(self.glass_full_u_inv_screen.as_ref(), inv_scr.0, inv_scr.1);
                             glass_full_set = true;
+                        }
+                        gl.uniform_4_f32(self.glass_full_u_grab_xform.as_ref(), 0.0, shf, inv_scr.0, -inv_scr.1);
+                    }
+                    UiBucket::GlassOverlay => {
+                        gl.use_program(Some(self.glass_full_prog));
+                        if !glass_full_set {
+                            gl.uniform_2_f32(self.glass_full_u_screen.as_ref(), swf, shf);
+                            gl.uniform_2_f32(self.glass_full_u_offset.as_ref(), 0.0, 0.0);
+                            gl.uniform_2_f32(self.glass_full_u_inv_screen.as_ref(), inv_scr.0, inv_scr.1);
+                            glass_full_set = true;
+                        }
+                        if let Some(ov) = self.overlay.as_ref() {
+                            gl.active_texture(glow::TEXTURE3);
+                            gl.bind_texture(glow::TEXTURE_2D, Some(ov.target.tex));
+                            gl.uniform_4_f32(self.glass_full_u_grab_xform.as_ref(), ov.xform[0], ov.xform[1], ov.xform[2], ov.xform[3]);
+                        } else {
+                            if let Some(g) = self.frost.as_ref().and_then(|f| f.grab.as_ref()) {
+                                gl.active_texture(glow::TEXTURE3);
+                                gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
+                            }
+                            gl.uniform_4_f32(self.glass_full_u_grab_xform.as_ref(), 0.0, shf, inv_scr.0, -inv_scr.1);
                         }
                     }
                 }
@@ -1555,12 +1649,13 @@ impl UiPass {
                             glass_lite_set = true;
                         }
                     }
-                    UiBucket::GlassFull => {
+                    UiBucket::GlassFull | UiBucket::GlassOverlay => {
                         gl.use_program(Some(self.glass_full_prog));
                         if !glass_full_set {
                             gl.uniform_2_f32(self.glass_full_u_screen.as_ref(), swf, shf);
                             gl.uniform_2_f32(self.glass_full_u_offset.as_ref(), ox, oy);
                             gl.uniform_2_f32(self.glass_full_u_inv_screen.as_ref(), inv_scr.0, inv_scr.1);
+                            gl.uniform_4_f32(self.glass_full_u_grab_xform.as_ref(), 0.0, shf, inv_scr.0, -inv_scr.1);
                             glass_full_set = true;
                         }
                     }

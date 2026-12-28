@@ -303,9 +303,9 @@ pub fn draw_mark(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect, lift: f32
 fn tab_lens_rect(mark: Rect, lift: f32) -> Rect {
     let lift = lift.clamp(0.0, 1.0);
     let (grow_x, grow_y) = if mark.w >= mark.h {
-        ((0.26 * lift).min((mark.h * 0.45 / mark.w.max(1.0)) * lift), 0.15 * lift)
+        ((0.28 * lift).min((mark.h * 0.50 / mark.w.max(1.0)) * lift), 0.22 * lift)
     } else {
-        (0.15 * lift, (0.26 * lift).min((mark.w * 0.45 / mark.h.max(1.0)) * lift))
+        (0.22 * lift, (0.28 * lift).min((mark.w * 0.50 / mark.h.max(1.0)) * lift))
     };
     Rect::new(
         mark.x - mark.w * grow_x * 0.5,
@@ -325,18 +325,19 @@ pub fn draw_tab_lens_shadow(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect
     let r = tab_lens_rect(mark, lift);
     let rad = r.w.min(r.h) * 0.5;
     let dark = is_dark(pal);
-    let soft = 8.0 * d;
-    let sh_a = (if dark { 0.36 } else { 0.16 }) * lift * fade;
+    let soft = 10.0 * d;
+    let sh_a = (if dark { 0.42 } else { 0.18 }) * lift * fade;
     if sh_a > 0.002 {
-        batch.glow(Rect::new(r.x, r.y + 2.5 * d, r.w, r.h), Rgba::hex(pal.shadow).with_alpha(sh_a), rad, soft);
+        batch.glow(Rect::new(r.x, r.y + 3.0 * d, r.w, r.h), Rgba::hex(pal.shadow).with_alpha(sh_a), rad, soft);
     }
 }
 
 /// Swollen clear iOS Liquid Glass droplet drawn OVER the navbar's bar + icons + labels while
-/// `lift > MARK_LIFT_MIN`. Expands into a wide horizontal stadium pill (+26% wide, +15% tall so
-/// its top/bottom edges sit subtly proud of the bar track) and refracts + magnifies + disperses
-/// (in `Full`) or layers a specular translucent sheen (in `Lite`/`Fast`) over the icons & labels
-/// beneath it. Call `draw_tab_lens_shadow` before icons/labels so the shadow never dims them.
+/// `lift > MARK_LIFT_MIN`. Expands into a plump stadium pill (+28% wide, +22% tall so its
+/// top/bottom edges sit subtly proud of the bar track) and refracts + magnifies + disperses
+/// (in `Full` at 1:1 native resolution) or layers a crisp specular sheen (in `Lite`/`Fast`)
+/// over the icons & labels beneath it. Call `draw_tab_lens_shadow` before icons/labels so the
+/// shadow never dims them.
 pub fn draw_tab_lens_overlay(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect, lift: f32, fade: f32) {
     if lift <= MARK_LIFT_MIN || fade <= 0.002 {
         return;
@@ -345,7 +346,8 @@ pub fn draw_tab_lens_overlay(batch: &mut Batch, pal: &Palette, d: f32, mark: Rec
     let r = tab_lens_rect(mark, lift);
     let rad = r.w.min(r.h) * 0.5;
     let dark = is_dark(pal);
-    let tint = if dark { [0.22, 0.22, 0.25, 0.18] } else { [1.0, 1.0, 1.0, 0.16] };
+    // Crystal-clear glass tint: keep the interior transparent so icons & refraction stay vivid.
+    let tint = if dark { [0.16, 0.18, 0.22, 0.05] } else { [1.0, 1.0, 1.0, 0.07] };
     batch.glass_tab_overlay(r, rad, tint, dark, d, LENS_BASE + 0.35 * lift, lift, fade);
 }
 

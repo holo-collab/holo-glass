@@ -50,12 +50,15 @@ enum Op {
     UiGlassFlat { first: u32, count: u32 },
     /// Ultra-lite frosted glass (`GlassTier::Lite`): single blurred backdrop tap + specular rim + press, no HalfGrab.
     UiGlassLite { slot: usize, first: u32, count: u32 },
-    /// Real liquid glass (`kind == 4`): reads `frost.slots[slot].(out, grab_q or grab)`.
+    /// Real liquid glass (`kind == 4`): reads `frost.slots[slot].(out, grab)`.
     Ui { slot: usize, first: u32, count: u32 },
+    /// Lifted overlay droplet (`kind == 4`, `params.z > 2.5`): reads 1:1 native-res `frost.overlay`.
+    UiOverlay { first: u32, count: u32 },
     /// GPU-resident retained UI buffer drawn with its own offset uniform (zero CPU copy/upload per frame).
     Retained {
         buf: wgpu::Buffer,
         ranges: std::sync::Arc<[(UiBucket, u32, u32)]>,
+        offset: (f32, f32),
         screen_bind: wgpu::BindGroup,
         fast_bind: wgpu::BindGroup,
         round_img_bind: wgpu::BindGroup,
@@ -67,6 +70,8 @@ enum Op {
     Scissor(Option<Rect>),
     /// Frosted glass: blur the regions of what is drawn so far into `frost.slots[slot]`.
     Capture(Capture),
+    /// 1:1 native-res local capture for a lifted Liquid Glass overlay droplet (zero blur passes).
+    CaptureOverlay { region: [f32; 4] },
 }
 
 const RING_SLOTS: usize = 3;
@@ -111,8 +116,20 @@ struct FrostSlot {
     half: Option<HalfGrab>,
 }
 
+/// Lazily allocated 1:1 native-resolution local capture target for lifted Liquid Glass droplets.
+struct OverlayGrab {
+    size: (u32, u32),
+    view: wgpu::TextureView,
+    xform_buf: wgpu::Buffer,
+    replay_screen_buf: wgpu::Buffer,
+    replay_screen_bind: wgpu::BindGroup,
+    retained_screen_buf: wgpu::Buffer,
+    retained_screen_bind: wgpu::BindGroup,
+    glass_bind: wgpu::BindGroup,
+}
+
 /// The pictures frosted/real glass are made in: a shared quarter-size blur scratch target `tmp`
-/// and lazily grown per-capture `slots`. Replaced only when the screen size changes.
+/// and lazily grown per-capture `slots`, plus an optional lazy 1:1 `overlay` target.
 struct FrostTargets {
     /// Quarter-size blurred backdrop size; `screen` is half-size sharp grab.
     size: (u32, u32),
@@ -120,6 +137,7 @@ struct FrostTargets {
     tmp: wgpu::TextureView,
     tmp_bind: wgpu::BindGroup,
     slots: Vec<FrostSlot>,
+    overlay: Option<OverlayGrab>,
 }
 
 fn make_frost_tex(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32)) -> wgpu::TextureView {
@@ -145,6 +163,7 @@ fn make_half_grab(
     format: wgpu::TextureFormat,
     screen: (u32, u32),
     out: &wgpu::TextureView,
+    full_grab_xform_buf: &wgpu::Buffer,
 ) -> HalfGrab {
     let view = make_frost_tex(device, format, screen);
     let grab_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -162,9 +181,71 @@ fn make_half_grab(
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(out) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(samp) },
+            wgpu::BindGroupEntry { binding: 3, resource: full_grab_xform_buf.as_entire_binding() },
         ],
     });
     HalfGrab { view, grab_bind, glass_bind }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_overlay_grab(
+    device: &wgpu::Device,
+    screen_layout: &wgpu::BindGroupLayout,
+    glass_layout: &wgpu::BindGroupLayout,
+    samp: &wgpu::Sampler,
+    format: wgpu::TextureFormat,
+    size: (u32, u32),
+    dummy_out: &wgpu::TextureView,
+) -> OverlayGrab {
+    let view = make_frost_tex(device, format, size);
+    let xform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("overlay grab xform"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let replay_screen_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("overlay replay screen"),
+        size: 48,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let replay_screen_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: screen_layout,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: replay_screen_buf.as_entire_binding() }],
+    });
+    let retained_screen_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("overlay retained screen"),
+        size: 48,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let retained_screen_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: screen_layout,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: retained_screen_buf.as_entire_binding() }],
+    });
+    let glass_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: glass_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(dummy_out) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(samp) },
+            wgpu::BindGroupEntry { binding: 3, resource: xform_buf.as_entire_binding() },
+        ],
+    });
+    OverlayGrab {
+        size,
+        view,
+        xform_buf,
+        replay_screen_buf,
+        replay_screen_bind,
+        retained_screen_buf,
+        retained_screen_bind,
+        glass_bind,
+    }
 }
 
 fn make_frost_slot(
@@ -186,6 +267,7 @@ fn make_frost_slot(
     FrostSlot { out, frost_bind, half: None }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn frost_targets(
     device: &wgpu::Device,
     page_layout: &wgpu::BindGroupLayout,
@@ -194,6 +276,7 @@ fn frost_targets(
     format: wgpu::TextureFormat,
     size: (u32, u32),
     screen: (u32, u32),
+    full_grab_xform_buf: &wgpu::Buffer,
 ) -> FrostTargets {
     let tmp = make_frost_tex(device, format, size);
     let tmp_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -206,8 +289,8 @@ fn frost_targets(
     });
     let mut first = make_frost_slot(device, page_layout, samp, format, size);
     // Slot 0 is the fallback dummy slot; give it a 1x1 HalfGrab so Op::Ui always has a bind group.
-    first.half = Some(make_half_grab(device, page_layout, glass_layout, samp, format, (1, 1), &first.out));
-    FrostTargets { size, screen, tmp, tmp_bind, slots: vec![first] }
+    first.half = Some(make_half_grab(device, page_layout, glass_layout, samp, format, (1, 1), &first.out, full_grab_xform_buf));
+    FrostTargets { size, screen, tmp, tmp_bind, slots: vec![first], overlay: None }
 }
 
 /// A blur quad: the padded region (x, y, w, h), then the step (x, y) and the size of the
@@ -239,6 +322,7 @@ pub struct Gl {
     screen_layout: wgpu::BindGroupLayout,
     screen_buf: wgpu::Buffer,
     screen_bind: wgpu::BindGroup,
+    full_grab_xform_buf: wgpu::Buffer,
     last_screen: Cell<(u32, u32, u32, u32)>,
     ui_basic_layout: wgpu::BindGroupLayout,
     ui_glass_layout: wgpu::BindGroupLayout,
@@ -268,6 +352,7 @@ pub struct Gl {
     /// Reusable scratch storage for glass capture replay culling (avoids per-frame heap allocs at 120 Hz).
     scratch_ui: RefCell<Vec<Instance>>,
     scratch_replays: RefCell<Vec<Vec<Vec<Op>>>>,
+    scratch_overlay_replay: RefCell<Vec<Op>>,
     ring: Cell<usize>,
     ui_bufs: [RefCell<Option<wgpu::Buffer>>; RING_SLOTS],
     page_bufs: [RefCell<Option<wgpu::Buffer>>; RING_SLOTS],
@@ -277,7 +362,7 @@ pub struct Gl {
 /// Zero SDF math, zero `textureDimensions`, zero `gl_FragCoord`, and only 7 scalar varyings
 /// so mobile TBDR GPUs (Adreno/Mali/Apple) maintain full wave occupancy at 120 Hz.
 const UI_FAST_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, vp_origin: vec2<f32>, vp_size: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var icons: texture_2d<f32>;
 @group(1) @binding(1) var glyphs: texture_2d<f32>;
@@ -296,10 +381,11 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
     let _unused = extra.x;
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let p = rect.xy + screen.offset + c * rect.zw;
+    let vp = (p - screen.vp_origin) / screen.vp_size;
     let uv = mix(uvr.xy, uvr.zw, c);
     let shape_uv = vec2<f32>(uvr.x, select(c.y, 1.0 - c.y, uvr.y < 0.0));
     var o: VOut;
-    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(vp.x * 2.0 - 1.0, 1.0 - vp.y * 2.0, 0.0, 1.0);
     o.uv = select(select(shape_uv, uv, params.w > 0.5), uv * screen.inv_glyph, params.w > 1.5);
     o.color = color;
     o.kind = params.w;
@@ -329,7 +415,7 @@ fn fs(
 /// Rounded cover images (`kind == 1`, `extra.x > 0`): only 8 scalar varyings and `sqrt` runs
 /// strictly on the 4 tiny corner quadrants (~3% of pixels), keeping cover grids at 120 Hz.
 const UI_ROUND_IMG_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, vp_origin: vec2<f32>, vp_size: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var icons: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -348,10 +434,11 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
     let _unused = params.x;
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let pos = rect.xy + screen.offset + c * rect.zw;
+    let vp = (pos - screen.vp_origin) / screen.vp_size;
     let half_size = rect.zw * 0.5;
     let rad = min(extra.x, min(half_size.x, half_size.y));
     var o: VOut;
-    o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(vp.x * 2.0 - 1.0, 1.0 - vp.y * 2.0, 0.0, 1.0);
     o.uv = mix(uvr.xy, uvr.zw, c);
     o.p = c * rect.zw - half_size;
     o.inner = half_size - vec2<f32>(rad);
@@ -377,7 +464,7 @@ fn fs(
 
 /// Rounded rects, stroked borders, and soft shadows: textureless and corner-only `sqrt`.
 const UI_SHAPE_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, vp_origin: vec2<f32>, vp_size: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 
 struct VOut {
@@ -395,9 +482,10 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
     let _unused = uvr.x;
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let pos = rect.xy + screen.offset + c * rect.zw;
+    let vp = (pos - screen.vp_origin) / screen.vp_size;
     let half_size = rect.zw * 0.5;
     var o: VOut;
-    o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(vp.x * 2.0 - 1.0, 1.0 - vp.y * 2.0, 0.0, 1.0);
     o.p = c * rect.zw - half_size;
     o.color = color;
     o.params = params;
@@ -440,7 +528,7 @@ fn fs(
 /// Frosted glass (`kind == 3`): single backdrop sample without reserving registers for the
 /// multi-tap refractive liquid-glass shader.
 const UI_FROST_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, vp_origin: vec2<f32>, vp_size: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var backdrop: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -461,9 +549,10 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
     let _unused = uvr.x;
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let pos = rect.xy + screen.offset + c * rect.zw;
+    let vp = (pos - screen.vp_origin) / screen.vp_size;
     let half_size = rect.zw * 0.5;
     var o: VOut;
-    o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(vp.x * 2.0 - 1.0, 1.0 - vp.y * 2.0, 0.0, 1.0);
     o.p = c * rect.zw - half_size;
     o.scr_uv = pos / screen.size;
     o.local_y = c.y;
@@ -547,7 +636,7 @@ fn ui_glass_lite_source() -> String {
 /// Textureless flat / solid-backed glass (`kind == 4`, `extra.z > 0.5`, non-lens): zero texture
 /// bindings, guarded rim `pow()`, and minimal register footprint for full TBDR wave occupancy.
 const UI_GLASS_FLAT_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, vp_origin: vec2<f32>, vp_size: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 
 struct VOut {
@@ -565,8 +654,9 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let pos = rect.xy + screen.offset + c * rect.zw;
+    let vp = (pos - screen.vp_origin) / screen.vp_size;
     var o: VOut;
-    o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(vp.x * 2.0 - 1.0, 1.0 - vp.y * 2.0, 0.0, 1.0);
     o.p = c * rect.zw - rect.zw * 0.5;
     o.color = color;
     o.params = params;
@@ -661,7 +751,7 @@ fn fs(
 /// (no HalfGrab, no 8-tap Vogel disc, no refraction) and layers the exact Liquid Glass directional
 /// specular rim, light-theme return edge, and touch-press glow on top.
 const UI_GLASS_LITE_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, vp_origin: vec2<f32>, vp_size: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var backdrop: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -682,8 +772,9 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let pos = rect.xy + screen.offset + c * rect.zw;
+    let vp = (pos - screen.vp_origin) / screen.vp_size;
     var o: VOut;
-    o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(vp.x * 2.0 - 1.0, 1.0 - vp.y * 2.0, 0.0, 1.0);
     o.p = c * rect.zw - rect.zw * 0.5;
     o.scr_uv = pos / screen.size;
     o.color = color;
@@ -753,12 +844,12 @@ fn fs(
         let vis = smoothstep(0.0, 0.12, m_amt) * live.z;
         let n = sd_round_rect_grad(p, half_size, rad);
         let lit = dot(n, normalize(vec2<f32>(G_LIGHT_X, G_LIGHT_Y)));
-        let outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
-        let spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0));
-        let rim_mul = select(0.72, 0.88, dark) * m_amt;
+        let outer_rim = pow(1.0 - clamp(-d / (2.4 * dens), 0.0, 1.0), 3.0);
+        let spec = outer_rim * (0.14 + 0.56 * max(lit, 0.0) + 0.34 * max(-lit, 0.0));
+        let rim_mul = select(0.78, 0.96, dark) * m_amt;
         let v_pos = clamp(0.5 - p.y / max(size.y, 1.0), 0.0, 1.0);
-        let sheen = select(0.032, 0.068, dark) * v_pos * v_pos * m_amt;
-        let fill_a = clamp(color.a * m_amt, 0.0, 0.24);
+        let sheen = select(0.028, 0.050, dark) * v_pos * v_pos * m_amt;
+        let fill_a = clamp(max(color.a, 0.08) * m_amt, 0.0, 0.14);
         let add = clamp(spec * rim_mul + sheen, 0.0, 1.0);
         let rgb = clamp(color.rgb * fill_a + vec3<f32>(add), vec3<f32>(0.0), vec3<f32>(1.0));
         let a_out = clamp(fill_a + add, 0.0, 1.0);
@@ -823,11 +914,12 @@ mod glass_source_tests {
 }
 
 const UI_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, pad: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, vp_origin: vec2<f32>, vp_size: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var backdrop: texture_2d<f32>;
 @group(1) @binding(1) var grab: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
+@group(1) @binding(3) var<uniform> grab_xform: vec4<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -858,8 +950,9 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
       @location(2) uvr: vec4<f32>, @location(3) params: vec4<f32>, @location(4) extra: vec4<f32>) -> VOut {
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let pos = rect.xy + screen.offset + c * rect.zw;
+    let vp = (pos - screen.vp_origin) / screen.vp_size;
     var o: VOut;
-    o.pos = vec4<f32>(pos.x / screen.size.x * 2.0 - 1.0, 1.0 - pos.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(vp.x * 2.0 - 1.0, 1.0 - vp.y * 2.0, 0.0, 1.0);
     o.p = c * rect.zw - rect.zw * 0.5;
     o.scr = pos;
     o.color = color;
@@ -943,30 +1036,34 @@ fn fs(
     }
     if (overlay) {
         let m_amt = clamp(mat, 0.0, 1.0);
-        let ov_bevel = min(10.5 * dens, min(half_size.x, half_size.y) * 0.45);
+        let ov_bevel = min(15.5 * dens, min(half_size.x, half_size.y) * 0.56);
         let ov_t = clamp(-d / ov_bevel, 0.0, 1.0);
-        let ov_hh = sqrt(2.0 * ov_t - ov_t * ov_t);
-        let ov_bend = (1.0 - ov_hh) * (1.0 - ov_hh);
-        let mag = p * (0.072 * m_amt * (1.0 - 0.25 * ov_bend));
-        let refr = n * (ov_bend * 10.5 * thick * m_amt * dens);
-        let at = (scr - mag - refr) / screen.size;
-        let disp = n * (ov_bend * 2.8 * thick * m_amt * dens) / screen.size;
-        let sharp = vec3<f32>(
-            textureSampleLevel(grab, samp, at + disp, 0.0).r,
+        let ov_hh = sqrt(max(2.0 * ov_t - ov_t * ov_t, 0.0));
+        let ov_edge = 1.0 - ov_hh;
+        let ov_bend = ov_edge * ov_edge;
+        let ov_steep = ov_bend * (0.55 + 0.45 * (1.0 - ov_t));
+        let mag = p * (0.115 * m_amt * (1.0 - 0.35 * ov_bend));
+        let refr = n * (ov_steep * 17.5 * thick * m_amt * dens);
+        let sample_px = scr - mag - refr;
+        let at = (sample_px - grab_xform.xy) * grab_xform.zw;
+        let disp = (n * (ov_steep * 4.5 * thick * m_amt * dens)) * grab_xform.zw;
+        var og = vec3<f32>(
+            textureSampleLevel(grab, samp, at + disp * 0.85, 0.0).r,
             textureSampleLevel(grab, samp, at, 0.0).g,
-            textureSampleLevel(grab, samp, at - disp, 0.0).b
+            textureSampleLevel(grab, samp, at - disp * 1.15, 0.0).b
         );
-        let soft = textureSampleLevel(backdrop, samp, at, 0.0).rgb;
-        var og = mix(sharp, soft, 0.02 + 0.04 * ov_bend);
-        og = sat(og, 1.12);
+        og = sat(og, 1.16);
         og = mix(og, color.rgb, color.a * m_amt);
+        og = og * (1.0 - select(0.06, 0.14, dark) * ov_bend * (1.0 - ov_t) * m_amt);
         let lit = dot(n, normalize(vec2<f32>(G_LIGHT_X, G_LIGHT_Y)));
-        let outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
-        let shoulder = pow(1.0 - ov_t, 3.5);
-        let spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0))
-                 + shoulder * (0.04 + 0.08 * max(lit, 0.0));
-        let rim_mul = select(0.72, 0.88, dark) * m_amt;
-        og = clamp(og + vec3<f32>(spec * rim_mul), vec3<f32>(0.0), vec3<f32>(1.0));
+        let outer_rim = pow(1.0 - clamp(-d / (2.4 * dens), 0.0, 1.0), 3.0);
+        let shoulder = pow(1.0 - ov_t, 4.2);
+        let spec = outer_rim * (0.14 + 0.56 * max(lit, 0.0) + 0.34 * max(-lit, 0.0))
+                 + shoulder * (0.04 + 0.11 * max(lit, 0.0) + 0.05 * max(-lit, 0.0));
+        let v_pos = clamp(0.5 - p.y / max(size.y, 1.0), 0.0, 1.0);
+        let dome = select(0.025, 0.045, dark) * v_pos * v_pos * (1.0 - 0.5 * ov_bend);
+        let rim_mul = select(0.78, 0.96, dark) * m_amt;
+        og = clamp(og + vec3<f32>(spec * rim_mul + dome * m_amt), vec3<f32>(0.0), vec3<f32>(1.0));
         let vis = smoothstep(0.0, 0.12, m_amt) * live.z;
         return vec4<f32>(og, 1.0) * (inside * vis * body);
     }
@@ -1032,7 +1129,7 @@ fn fs(
 "#;
 
 const PAGE_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, pad: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, vp_origin: vec2<f32>, vp_size: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -1047,8 +1144,9 @@ struct VOut {
 fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1) params: vec4<f32>) -> VOut {
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let p = rect.xy + c * rect.zw;
+    let vp = (p - screen.vp_origin) / screen.vp_size;
     var o: VOut;
-    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(vp.x * 2.0 - 1.0, 1.0 - vp.y * 2.0, 0.0, 1.0);
     o.uv = c;
     o.alpha = params.x;
     return o;
@@ -1063,7 +1161,7 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
 "#;
 
 const PAGE_OPAQUE_WGSL: &str = r#"
-struct Screen { size: vec2<f32>, pad: vec2<f32> };
+struct Screen { size: vec2<f32>, inv_glyph: vec2<f32>, offset: vec2<f32>, vp_origin: vec2<f32>, vp_size: vec2<f32>, pad: vec2<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -1078,8 +1176,9 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1)
     let _unused = params.x;
     let c = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let p = rect.xy + c * rect.zw;
+    let vp = (p - screen.vp_origin) / screen.vp_size;
     var o: VOut;
-    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(vp.x * 2.0 - 1.0, 1.0 - vp.y * 2.0, 0.0, 1.0);
     o.uv = c;
     return o;
 }
@@ -1326,12 +1425,28 @@ impl Gl {
         });
         let ui_glass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[texture_entry(0), texture_entry(1), sampler_entry(2)],
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                sampler_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
         });
         let page_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[texture_entry(0), sampler_entry(1)] });
         let screen_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 32,
+            size: 48,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let full_grab_xform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("full grab xform"),
+            size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1408,7 +1523,7 @@ impl Gl {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let frost = frost_targets(&device, &page_layout, &ui_glass_layout, &smooth, format, (1, 1), (1, 1));
+        let frost = frost_targets(&device, &page_layout, &ui_glass_layout, &smooth, format, (1, 1), (1, 1), &full_grab_xform_buf);
         let blur_bufs = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -1425,6 +1540,7 @@ impl Gl {
             screen_layout,
             screen_buf,
             screen_bind,
+            full_grab_xform_buf,
             last_screen: Cell::new((0, 0, 0, 0)),
             mip_layout: page_layout.clone(),
             ui_basic_layout,
@@ -1452,6 +1568,7 @@ impl Gl {
             frame: RefCell::default(),
             scratch_ui: RefCell::default(),
             scratch_replays: RefCell::default(),
+            scratch_overlay_replay: RefCell::default(),
             ring: Cell::new(0),
             ui_bufs: std::array::from_fn(|_| RefCell::new(None)),
             page_bufs: std::array::from_fn(|_| RefCell::new(None)),
@@ -1499,8 +1616,8 @@ impl Gl {
     /// Shrinks offscreen glass/blur scratch targets back to 1×1 to release GPU memory when backgrounded.
     pub fn clear_frost_targets(&self) {
         let mut f = self.frost.borrow_mut();
-        if f.size != (1, 1) || f.screen != (1, 1) || f.slots.len() > 1 {
-            *f = frost_targets(&self.device, &self.page_layout, &self.ui_glass_layout, &self.smooth, self.format, (1, 1), (1, 1));
+        if f.size != (1, 1) || f.screen != (1, 1) || f.slots.len() > 1 || f.overlay.is_some() {
+            *f = frost_targets(&self.device, &self.page_layout, &self.ui_glass_layout, &self.smooth, self.format, (1, 1), (1, 1), &self.full_grab_xform_buf);
         }
     }
 
@@ -1543,10 +1660,17 @@ impl Gl {
         let screen_key = (size.0, size.1, gw, gh);
         if self.last_screen.get() != screen_key {
             self.last_screen.set(screen_key);
+            let swf = size.0.max(1) as f32;
+            let shf = size.1.max(1) as f32;
             self.queue.write_buffer(
                 &self.screen_buf,
                 0,
-                bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 1.0 / gw as f32, 1.0 / gh as f32, 0.0, 0.0, 0.0, 0.0]),
+                bytemuck::cast_slice(&[swf, shf, 1.0 / gw as f32, 1.0 / gh as f32, 0.0, 0.0, 0.0, 0.0, swf, shf, 0.0, 0.0]),
+            );
+            self.queue.write_buffer(
+                &self.full_grab_xform_buf,
+                0,
+                bytemuck::cast_slice(&[0.0f32, 0.0, 1.0 / swf, 1.0 / shf]),
             );
         }
 
@@ -1583,12 +1707,146 @@ impl Gl {
                 ops.clear();
             }
         }
+        let mut overlay_replay = self.scratch_overlay_replay.borrow_mut();
+        overlay_replay.clear();
+        let mut overlay_region: Option<[f32; 4]> = None;
+        let mut overlay_at: Option<usize> = None;
+        for (at, op) in frame.ops.iter().enumerate() {
+            if let Op::CaptureOverlay { region } = op {
+                overlay_region = Some(*region);
+                overlay_at = Some(at);
+            }
+        }
+        let cull_ops = |ops_slice: &[Op], single: &[[f32; 4]], ui_in: &[Instance], all_ui_out: &mut Vec<Instance>, dst: &mut Vec<Op>| {
+            dst.clear();
+            for (op_i, bop) in ops_slice.iter().enumerate() {
+                match bop {
+                    Op::UiFast { bind, first, count } => {
+                        let mut f = *first;
+                        let mut cnt = *count;
+                        if op_i == 0 && skip_bg_inst == Some(f) && cnt > 0 {
+                            f += 1;
+                            cnt -= 1;
+                        }
+                        let start_i = all_ui_out.len() as u32;
+                        for inst in &ui_in[f as usize..(f + cnt) as usize] {
+                            if inst_hits_any(inst, single) {
+                                all_ui_out.push(*inst);
+                            }
+                        }
+                        let n = all_ui_out.len() as u32 - start_i;
+                        if n > 0 {
+                            dst.push(Op::UiFast { bind: bind.clone(), first: start_i, count: n });
+                        }
+                    }
+                    Op::UiRoundImg { bind, first, count } => {
+                        let start_i = all_ui_out.len() as u32;
+                        for inst in &ui_in[*first as usize..(*first + *count) as usize] {
+                            if inst_hits_any(inst, single) {
+                                all_ui_out.push(*inst);
+                            }
+                        }
+                        let n = all_ui_out.len() as u32 - start_i;
+                        if n > 0 {
+                            dst.push(Op::UiRoundImg { bind: bind.clone(), first: start_i, count: n });
+                        }
+                    }
+                    Op::UiShape { first, count } => {
+                        let start_i = all_ui_out.len() as u32;
+                        for inst in &ui_in[*first as usize..(*first + *count) as usize] {
+                            if inst_hits_any(inst, single) {
+                                all_ui_out.push(*inst);
+                            }
+                        }
+                        let n = all_ui_out.len() as u32 - start_i;
+                        if n > 0 {
+                            dst.push(Op::UiShape { first: start_i, count: n });
+                        }
+                    }
+                    Op::UiFrost { slot: s, first, count } => {
+                        let start_i = all_ui_out.len() as u32;
+                        for inst in &ui_in[*first as usize..(*first + *count) as usize] {
+                            if inst_hits_any(inst, single) {
+                                all_ui_out.push(*inst);
+                            }
+                        }
+                        let n = all_ui_out.len() as u32 - start_i;
+                        if n > 0 {
+                            dst.push(Op::UiFrost { slot: *s, first: start_i, count: n });
+                        }
+                    }
+                    Op::UiGlassFlat { first, count } => {
+                        let start_i = all_ui_out.len() as u32;
+                        for inst in &ui_in[*first as usize..(*first + *count) as usize] {
+                            if inst_hits_any(inst, single) {
+                                all_ui_out.push(*inst);
+                            }
+                        }
+                        let n = all_ui_out.len() as u32 - start_i;
+                        if n > 0 {
+                            dst.push(Op::UiGlassFlat { first: start_i, count: n });
+                        }
+                    }
+                    Op::UiGlassLite { slot: s, first, count } => {
+                        let start_i = all_ui_out.len() as u32;
+                        for inst in &ui_in[*first as usize..(*first + *count) as usize] {
+                            if inst_hits_any(inst, single) {
+                                all_ui_out.push(*inst);
+                            }
+                        }
+                        let n = all_ui_out.len() as u32 - start_i;
+                        if n > 0 {
+                            dst.push(Op::UiGlassLite { slot: *s, first: start_i, count: n });
+                        }
+                    }
+                    Op::Ui { slot: s, first, count } => {
+                        let start_i = all_ui_out.len() as u32;
+                        for inst in &ui_in[*first as usize..(*first + *count) as usize] {
+                            if inst_hits_any(inst, single) {
+                                all_ui_out.push(*inst);
+                            }
+                        }
+                        let n = all_ui_out.len() as u32 - start_i;
+                        if n > 0 {
+                            dst.push(Op::Ui { slot: *s, first: start_i, count: n });
+                        }
+                    }
+                    Op::UiOverlay { first, count } => {
+                        let start_i = all_ui_out.len() as u32;
+                        for inst in &ui_in[*first as usize..(*first + *count) as usize] {
+                            if inst_hits_any(inst, single) {
+                                all_ui_out.push(*inst);
+                            }
+                        }
+                        let n = all_ui_out.len() as u32 - start_i;
+                        if n > 0 {
+                            dst.push(Op::UiOverlay { first: start_i, count: n });
+                        }
+                    }
+                    Op::Page { bind, index, opaque } => dst.push(Op::Page { bind: bind.clone(), index: *index, opaque: *opaque }),
+                    Op::Retained { buf, ranges, offset, screen_bind, fast_bind, round_img_bind } => {
+                        dst.push(Op::Retained {
+                            buf: buf.clone(),
+                            ranges: ranges.clone(),
+                            offset: *offset,
+                            screen_bind: screen_bind.clone(),
+                            fast_bind: fast_bind.clone(),
+                            round_img_bind: round_img_bind.clone(),
+                        });
+                    }
+                    Op::Scissor(rect) => dst.push(Op::Scissor(*rect)),
+                    Op::Hole(_) | Op::Capture(_) | Op::CaptureOverlay { .. } => {}
+                }
+            }
+        };
+        if frame.captures > 0 || overlay_at.is_some() {
+            all_ui.reserve(frame.ui.len() + frame.ui.len() / 4);
+            all_ui.extend_from_slice(&frame.ui);
+        }
         if frame.captures > 0 {
             let mut quads = [[0.0f32; 8]; CAPTURES * 2 * MAX_REGIONS];
             let (qw, qh) = self.frost.borrow().size;
             let dims = (qw as f32, qh as f32);
-            all_ui.reserve(frame.ui.len() + frame.ui.len() / 4);
-            all_ui.extend_from_slice(&frame.ui);
             let mut slot = 0usize;
             for (at, op) in frame.ops.iter().enumerate() {
                 let Op::Capture(c) = op else { continue };
@@ -1604,114 +1862,7 @@ impl Gl {
                 for (i, r) in regions.iter().enumerate() {
                     quads[base_q + i] = [r[0], r[1], r[2], r[3], c.step, 0.0, dims.0, dims.1];
                     quads[base_q + MAX_REGIONS + i] = [r[0], r[1], r[2], r[3], 0.0, c.step, dims.0, dims.1];
-                    let single = &regions[i..i + 1];
-                    let culled = &mut per_region[i];
-                    culled.clear();
-                    for (op_i, bop) in frame.ops[..at].iter().enumerate() {
-                        match bop {
-                            Op::UiFast { bind, first, count } => {
-                                let mut f = *first;
-                                let mut cnt = *count;
-                                if op_i == 0 && skip_bg_inst == Some(f) && cnt > 0 {
-                                    f += 1;
-                                    cnt -= 1;
-                                }
-                                let start_i = all_ui.len() as u32;
-                                for inst in &frame.ui[f as usize..(f + cnt) as usize] {
-                                    if inst_hits_any(inst, single) {
-                                        all_ui.push(*inst);
-                                    }
-                                }
-                                let n = all_ui.len() as u32 - start_i;
-                                if n > 0 {
-                                    culled.push(Op::UiFast { bind: bind.clone(), first: start_i, count: n });
-                                }
-                            }
-                            Op::UiRoundImg { bind, first, count } => {
-                                let start_i = all_ui.len() as u32;
-                                for inst in &frame.ui[*first as usize..(*first + *count) as usize] {
-                                    if inst_hits_any(inst, single) {
-                                        all_ui.push(*inst);
-                                    }
-                                }
-                                let n = all_ui.len() as u32 - start_i;
-                                if n > 0 {
-                                    culled.push(Op::UiRoundImg { bind: bind.clone(), first: start_i, count: n });
-                                }
-                            }
-                            Op::UiShape { first, count } => {
-                                let start_i = all_ui.len() as u32;
-                                for inst in &frame.ui[*first as usize..(*first + *count) as usize] {
-                                    if inst_hits_any(inst, single) {
-                                        all_ui.push(*inst);
-                                    }
-                                }
-                                let n = all_ui.len() as u32 - start_i;
-                                if n > 0 {
-                                    culled.push(Op::UiShape { first: start_i, count: n });
-                                }
-                            }
-                            Op::UiFrost { slot: s, first, count } => {
-                                let start_i = all_ui.len() as u32;
-                                for inst in &frame.ui[*first as usize..(*first + *count) as usize] {
-                                    if inst_hits_any(inst, single) {
-                                        all_ui.push(*inst);
-                                    }
-                                }
-                                let n = all_ui.len() as u32 - start_i;
-                                if n > 0 {
-                                    culled.push(Op::UiFrost { slot: *s, first: start_i, count: n });
-                                }
-                            }
-                            Op::UiGlassFlat { first, count } => {
-                                let start_i = all_ui.len() as u32;
-                                for inst in &frame.ui[*first as usize..(*first + *count) as usize] {
-                                    if inst_hits_any(inst, single) {
-                                        all_ui.push(*inst);
-                                    }
-                                }
-                                let n = all_ui.len() as u32 - start_i;
-                                if n > 0 {
-                                    culled.push(Op::UiGlassFlat { first: start_i, count: n });
-                                }
-                            }
-                            Op::UiGlassLite { slot: s, first, count } => {
-                                let start_i = all_ui.len() as u32;
-                                for inst in &frame.ui[*first as usize..(*first + *count) as usize] {
-                                    if inst_hits_any(inst, single) {
-                                        all_ui.push(*inst);
-                                    }
-                                }
-                                let n = all_ui.len() as u32 - start_i;
-                                if n > 0 {
-                                    culled.push(Op::UiGlassLite { slot: *s, first: start_i, count: n });
-                                }
-                            }
-                            Op::Ui { slot: s, first, count } => {
-                                let start_i = all_ui.len() as u32;
-                                for inst in &frame.ui[*first as usize..(*first + *count) as usize] {
-                                    if inst_hits_any(inst, single) {
-                                        all_ui.push(*inst);
-                                    }
-                                }
-                                let n = all_ui.len() as u32 - start_i;
-                                if n > 0 {
-                                    culled.push(Op::Ui { slot: *s, first: start_i, count: n });
-                                }
-                            }
-                            Op::Page { bind, index, opaque } => culled.push(Op::Page { bind: bind.clone(), index: *index, opaque: *opaque }),
-                            Op::Retained { buf, ranges, screen_bind, fast_bind, round_img_bind } => {
-                                culled.push(Op::Retained {
-                                    buf: buf.clone(),
-                                    ranges: ranges.clone(),
-                                    screen_bind: screen_bind.clone(),
-                                    fast_bind: fast_bind.clone(),
-                                    round_img_bind: round_img_bind.clone(),
-                                });
-                            }
-                            Op::Scissor(_) | Op::Hole(_) | Op::Capture(_) => {}
-                        }
-                    }
+                    cull_ops(&frame.ops[..at], &regions[i..i + 1], &frame.ui, &mut all_ui, &mut per_region[i]);
                 }
                 slot += 1;
             }
@@ -1719,6 +1870,9 @@ impl Gl {
                 let used = slot * 2 * MAX_REGIONS;
                 self.queue.write_buffer(&self.blur_bufs[ring], 0, bytemuck::cast_slice(&quads[..used]));
             }
+        }
+        if let (Some(at), Some(region)) = (overlay_at, overlay_region) {
+            cull_ops(&frame.ops[..at], &[region], &frame.ui, &mut all_ui, &mut overlay_replay);
         }
 
         let ui_slice = if all_ui.is_empty() { frame.ui.as_slice() } else { all_ui.as_slice() };
@@ -1738,6 +1892,13 @@ impl Gl {
                 slot += 1;
             }
         }
+        // Bake the 1:1 local droplet capture after frost slots (so frosted bars inside the droplet
+        // replay with their baked blurred backdrops), with zero blur passes.
+        if let Some(region) = overlay_region {
+            if !overlay_replay.is_empty() {
+                self.capture_overlay_pass(&mut enc, region, &overlay_replay, ui.as_ref(), pages.as_ref(), size, (gw, gh), clear_color);
+            }
+        }
         {
             let load_op = if frame.discard_color && skip_bg_inst.is_none() && frame.clear_color.is_none() {
                 wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
@@ -1746,7 +1907,7 @@ impl Gl {
             };
             let mut pass = begin_pass(&mut enc, target, load_op);
             pass.set_bind_group(0, &self.screen_bind, &[]);
-            self.play(&mut pass, &frame.ops, ui.as_ref(), pages.as_ref(), size, false, skip_bg_inst);
+            self.play(&mut pass, &frame.ops, ui.as_ref(), pages.as_ref(), size, false, None, skip_bg_inst);
         }
         enc.finish()
     }
@@ -1754,7 +1915,17 @@ impl Gl {
     /// Plays drawing ops into a pass. `replay` is the frosted glass drawing the screen again
     /// into its small copy: it leaves out the see-through holes.
     #[allow(clippy::too_many_arguments)]
-    fn play(&self, pass: &mut wgpu::RenderPass<'_>, ops: &[Op], ui: Option<&wgpu::Buffer>, pages: Option<&wgpu::Buffer>, size: (u32, u32), replay: bool, skip_bg_inst: Option<u32>) {
+    fn play(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        ops: &[Op],
+        ui: Option<&wgpu::Buffer>,
+        pages: Option<&wgpu::Buffer>,
+        size: (u32, u32),
+        replay: bool,
+        overlay_ctx: Option<(&wgpu::BindGroup, &wgpu::BindGroup, [f32; 4])>,
+        skip_bg_inst: Option<u32>,
+    ) {
         let frost = self.frost.borrow();
         let mut ui_bound = false;
         let mut page_bound: Option<bool> = None;
@@ -1842,8 +2013,25 @@ impl Gl {
                     }
                     pass.draw(0..4, *first..first + count);
                 }
-                (Op::Retained { buf, ranges, screen_bind, fast_bind, round_img_bind }, _, _) => {
-                    pass.set_bind_group(0, screen_bind, &[]);
+                (Op::UiOverlay { first, count }, Some(buf), _) => {
+                    let bind = frost
+                        .overlay
+                        .as_ref()
+                        .map(|o| &o.glass_bind)
+                        .or_else(|| frost.slots[0].half.as_ref().map(|h| &h.glass_bind))
+                        .expect("slot 0 half grab");
+                    pass.set_pipeline(&self.ui_pipeline);
+                    pass.set_bind_group(1, bind, &[]);
+                    if !ui_bound {
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        ui_bound = true;
+                        page_bound = None;
+                    }
+                    pass.draw(0..4, *first..*first + *count);
+                }
+                (Op::Retained { buf, ranges, screen_bind, fast_bind, round_img_bind, .. }, _, _) => {
+                    let sb = overlay_ctx.map(|(_, ret, _)| ret).unwrap_or(screen_bind);
+                    pass.set_bind_group(0, sb, &[]);
                     pass.set_vertex_buffer(0, buf.slice(..));
                     for &(bucket, first, end) in ranges.iter() {
                         match bucket {
@@ -1861,11 +2049,11 @@ impl Gl {
                             UiBucket::GlassFlat => {
                                 pass.set_pipeline(&self.ui_glass_flat_pipeline);
                             }
-                            UiBucket::Frost | UiBucket::Glass => continue,
+                            UiBucket::Frost | UiBucket::Glass | UiBucket::GlassOverlay => continue,
                         }
                         pass.draw(0..4, first..end);
                     }
-                    pass.set_bind_group(0, &self.screen_bind, &[]);
+                    pass.set_bind_group(0, overlay_ctx.map(|(rep, _, _)| rep).unwrap_or(&self.screen_bind), &[]);
                     ui_bound = false;
                     page_bound = None;
                 }
@@ -1891,6 +2079,20 @@ impl Gl {
                             pass.set_scissor_rect(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
                         }
                         None => pass.set_scissor_rect(0, 0, size.0, size.1),
+                    }
+                }
+                (Op::Scissor(rect), _, _) if overlay_ctx.is_some() => {
+                    let [ox, oy, ow, oh] = overlay_ctx.unwrap().2;
+                    let (owu, ohu) = (ow as u32, oh as u32);
+                    match rect {
+                        Some(r) => {
+                            let x0 = (r.x - ox).max(0.0).floor() as u32;
+                            let y0 = (r.y - oy).max(0.0).floor() as u32;
+                            let x1 = ((r.x + r.w - ox).ceil().max(0.0) as u32).min(owu);
+                            let y1 = ((r.y + r.h - oy).ceil().max(0.0) as u32).min(ohu);
+                            pass.set_scissor_rect(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
+                        }
+                        None => pass.set_scissor_rect(0, 0, owu, ohu),
                     }
                 }
                 (Op::Hole(r), _, _) if !replay => {
@@ -1923,7 +2125,7 @@ impl Gl {
             let idx = (slot + 1).min(f.slots.len() - 1);
             let s = &mut f.slots[idx];
             if s.half.is_none() {
-                s.half = Some(make_half_grab(&self.device, &self.page_layout, &self.ui_glass_layout, &self.smooth, self.format, screen, &s.out));
+                s.half = Some(make_half_grab(&self.device, &self.page_layout, &self.ui_glass_layout, &self.smooth, self.format, screen, &s.out, &self.full_grab_xform_buf));
             }
         }
         let f = self.frost.borrow();
@@ -1952,7 +2154,7 @@ impl Gl {
                 let y1 = (((r[1] + r[3]) * sy).ceil().max(0.0) as u32).min(gh);
                 if x1 > x0 && y1 > y0 {
                     pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                    self.play(&mut pass, ops, ui, pages, size, true, None);
+                    self.play(&mut pass, ops, ui, pages, size, true, None, None);
                 }
             }
         }
@@ -1968,6 +2170,60 @@ impl Gl {
             pass.set_vertex_buffer(0, blur_buf.slice(..));
             pass.draw(0..4, from..to);
         }
+    }
+
+    /// Replays ops overlapping the lifted droplet region directly into `frost.overlay` at 1:1
+    /// native resolution (zero blur passes).
+    #[allow(clippy::too_many_arguments)]
+    fn capture_overlay_pass(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        region: [f32; 4],
+        ops: &[Op],
+        ui: Option<&wgpu::Buffer>,
+        pages: Option<&wgpu::Buffer>,
+        size: (u32, u32),
+        glyph_size: (u32, u32),
+        clear_color: wgpu::Color,
+    ) {
+        let f = self.frost.borrow();
+        let Some(ov) = f.overlay.as_ref() else { return };
+        let (x0, y0, ow, oh) = (region[0], region[1], region[2], region[3]);
+        let swf = size.0.max(1) as f32;
+        let shf = size.1.max(1) as f32;
+        let inv_gw = 1.0 / glyph_size.0.max(1) as f32;
+        let inv_gh = 1.0 / glyph_size.1.max(1) as f32;
+        let tw = ov.size.0 as f32;
+        let th = ov.size.1 as f32;
+        self.queue.write_buffer(&ov.xform_buf, 0, bytemuck::cast_slice(&[x0, y0, 1.0 / tw, 1.0 / th]));
+        self.queue.write_buffer(
+            &ov.replay_screen_buf,
+            0,
+            bytemuck::cast_slice(&[swf, shf, inv_gw, inv_gh, 0.0, 0.0, x0, y0, tw, th, 0.0, 0.0]),
+        );
+        let (ox, oy) = ops
+            .iter()
+            .find_map(|o| if let Op::Retained { offset, .. } = o { Some(*offset) } else { None })
+            .unwrap_or((0.0, 0.0));
+        self.queue.write_buffer(
+            &ov.retained_screen_buf,
+            0,
+            bytemuck::cast_slice(&[swf, shf, inv_gw, inv_gh, ox, oy, x0, y0, tw, th, 0.0, 0.0]),
+        );
+        let mut pass = begin_pass(enc, &ov.view, wgpu::LoadOp::Clear(clear_color));
+        pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, (ow as u32).min(ov.size.0), (oh as u32).min(ov.size.1));
+        pass.set_bind_group(0, &ov.replay_screen_bind, &[]);
+        self.play(
+            &mut pass,
+            ops,
+            ui,
+            pages,
+            size,
+            true,
+            Some((&ov.replay_screen_bind, &ov.retained_screen_bind, region)),
+            None,
+        );
     }
 
     /// Leaves `r` see-through in this frame's picture: the HDR video shows there (see
@@ -2132,13 +2388,20 @@ enum UiBucket {
     Frost,
     GlassFlat,
     Glass,
+    GlassOverlay,
 }
 
 #[inline]
 fn ui_bucket(inst: &Instance) -> UiBucket {
     let kind = inst.params[3];
     if kind > 3.5 {
-        if inst.extra[2] > 0.5 && inst.params[2] <= 0.5 { UiBucket::GlassFlat } else { UiBucket::Glass }
+        if inst.extra[2] > 0.5 && inst.params[2] <= 0.5 {
+            UiBucket::GlassFlat
+        } else if inst.params[2] > 2.5 {
+            UiBucket::GlassOverlay
+        } else {
+            UiBucket::Glass
+        }
     } else if kind > 2.5 {
         UiBucket::Frost
     } else if kind > 1.5 {
@@ -2182,7 +2445,7 @@ impl UiPass {
     pub fn new_retained(gl: &Gl) -> RetainedUi {
         let screen_buf = gl.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("retained screen"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2296,19 +2559,12 @@ impl UiPass {
             }
         };
         let (gw, gh) = (glyphs.size.0.max(1), glyphs.size.1.max(1));
+        let swf = screen.0.max(1) as f32;
+        let shf = screen.1.max(1) as f32;
         gl.queue.write_buffer(
             &r.screen_buf,
             0,
-            bytemuck::cast_slice(&[
-                screen.0.max(1) as f32,
-                screen.1.max(1) as f32,
-                1.0 / gw as f32,
-                1.0 / gh as f32,
-                offset.0,
-                offset.1,
-                0.0,
-                0.0,
-            ]),
+            bytemuck::cast_slice(&[swf, shf, 1.0 / gw as f32, 1.0 / gh as f32, offset.0, offset.1, 0.0, 0.0, swf, shf, 0.0, 0.0]),
         );
         let mut frame = gl.frame.borrow_mut();
         if let Some([cr, cg, cb, ca]) = clear_rgba {
@@ -2321,6 +2577,7 @@ impl UiPass {
         frame.ops.push(Op::Retained {
             buf: buf.clone(),
             ranges: r.ranges.clone(),
+            offset,
             screen_bind: r.screen_bind.clone(),
             fast_bind,
             round_img_bind,
@@ -2405,6 +2662,13 @@ impl UiPass {
                         frame.ops.push(Op::Ui { slot: frost_slot, first, count });
                     }
                 }
+                UiBucket::GlassOverlay => {
+                    if gl.glass_tier.get() == GlassTier::Lite {
+                        frame.ops.push(Op::UiGlassLite { slot: frost_slot, first, count });
+                    } else {
+                        frame.ops.push(Op::UiOverlay { first, count });
+                    }
+                }
             }
             pos = end;
         }
@@ -2433,7 +2697,7 @@ impl UiPass {
         {
             let mut f = gl.frost.borrow_mut();
             if f.size != size || f.screen != half {
-                *f = frost_targets(&gl.device, &gl.page_layout, &gl.ui_glass_layout, &gl.smooth, gl.format, size, half);
+                *f = frost_targets(&gl.device, &gl.page_layout, &gl.ui_glass_layout, &gl.smooth, gl.format, size, half, &gl.full_grab_xform_buf);
             }
         }
         // Two passes of separable blur: step scales with `blur_div` so the physical blur radius stays constant.
@@ -2465,6 +2729,46 @@ impl UiPass {
             drop(f);
             gl.frame.borrow_mut().ops.push(Op::Capture(cap));
         }
+    }
+
+    /// 1:1 native-resolution local capture for a lifted Liquid Glass overlay droplet (zero blur
+    /// passes, ~0.5 MB lazy texture on 3x phones) so icons and text stay pixel-crisp under lens
+    /// magnification.
+    pub fn capture_overlay(&mut self, gl: &Gl, screen: (i32, i32), region: Rect) {
+        if gl.glass_tier.get() != GlassTier::Full {
+            return;
+        }
+        let scr = (screen.0.max(1), screen.1.max(1));
+        let (sw, sh) = (scr.0 as f32, scr.1 as f32);
+        let pad = (region.h * 0.45).max(48.0);
+        let rx0 = (region.x - pad).floor().max(0.0);
+        let ry0 = (region.y - pad).floor().max(0.0);
+        let rx1 = (region.x + region.w + pad).ceil().min(sw);
+        let ry1 = (region.y + region.h + pad).ceil().min(sh);
+        let w = (rx1 - rx0).max(1.0) as u32;
+        let h = (ry1 - ry0).max(1.0) as u32;
+        let tw = w.div_ceil(64).saturating_mul(64).min(scr.0 as u32).max(w.min(scr.0 as u32));
+        let th = h.div_ceil(64).saturating_mul(64).min(scr.1 as u32).max(h.min(scr.1 as u32));
+        let mut f = gl.frost.borrow_mut();
+        if f.overlay.as_ref().is_none_or(|o| o.size.0 < tw || o.size.1 < th) {
+            let dummy_out = f.slots[0].out.clone();
+            f.overlay = Some(make_overlay_grab(
+                &gl.device,
+                &gl.screen_layout,
+                &gl.ui_glass_layout,
+                &gl.smooth,
+                gl.format,
+                (tw, th),
+                &dummy_out,
+            ));
+        }
+        let ov_size = f.overlay.as_ref().unwrap().size;
+        let ow = ov_size.0.min(scr.0 as u32) as f32;
+        let oh = ov_size.1.min(scr.1 as u32) as f32;
+        let x0 = rx0.min((sw - ow).max(0.0)).max(0.0);
+        let y0 = ry0.min((sh - oh).max(0.0)).max(0.0);
+        drop(f);
+        gl.frame.borrow_mut().ops.push(Op::CaptureOverlay { region: [x0, y0, ow, oh] });
     }
 }
 
