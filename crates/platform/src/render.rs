@@ -1166,13 +1166,22 @@ impl Renderer {
             }
             return;
         }
+        let tier = self.glass_tier;
+        let allow_overlay_recapture = tier == GlassTier::Full;
         let promoted = if self.captured { None } else { promote_solid_glass(items, screen) };
         let items = promoted.as_deref().unwrap_or(items);
-        let first = if self.captured { None } else { items.iter().position(needs_backdrop) };
+        let first = if self.captured {
+            if allow_overlay_recapture {
+                items.iter().position(is_overlay_lens)
+            } else {
+                None
+            }
+        } else {
+            items.iter().position(|i| needs_backdrop_for(i, tier))
+        };
         if first.is_none() {
             self.pass.draw(gl, &self.icons.tex, &self.glyphs.tex, items, screen, clear);
-        } else {
-            let allow_overlay_recapture = self.glass_tier == GlassTier::Full;
+        } else if self.captured {
             let flush = |pass: &mut gpu::UiPass, slice: &[holo_glass_draw::batch::Instance], drawn: &mut bool| {
                 let do_clear = clear && !*drawn;
                 if !slice.is_empty() || do_clear {
@@ -1183,7 +1192,30 @@ impl Renderer {
             let mut cur = 0usize;
             let mut drawn_any = false;
             while cur < items.len() {
-                let Some(rel_k) = items[cur..].iter().position(needs_backdrop) else {
+                let Some(rel_k) = items[cur..].iter().position(is_overlay_lens) else {
+                    flush(&mut self.pass, &items[cur..], &mut drawn_any);
+                    break;
+                };
+                flush(&mut self.pass, &items[cur..cur + rel_k], &mut drawn_any);
+                cur += rel_k;
+                let end = cur + 1;
+                let regions = glass_strips(&items[cur..end], screen);
+                self.pass.capture_backdrop(gl, screen, &regions, self.frost_radius);
+                flush(&mut self.pass, &items[cur..end], &mut drawn_any);
+                cur = end;
+            }
+        } else {
+            let flush = |pass: &mut gpu::UiPass, slice: &[holo_glass_draw::batch::Instance], drawn: &mut bool| {
+                let do_clear = clear && !*drawn;
+                if !slice.is_empty() || do_clear {
+                    pass.draw(gl, &self.icons.tex, &self.glyphs.tex, slice, screen, do_clear);
+                    *drawn = true;
+                }
+            };
+            let mut cur = 0usize;
+            let mut drawn_any = false;
+            while cur < items.len() {
+                let Some(rel_k) = items[cur..].iter().position(|i| needs_backdrop_for(i, tier)) else {
                     flush(&mut self.pass, &items[cur..], &mut drawn_any);
                     break;
                 };
@@ -1305,6 +1337,15 @@ pub fn needs_backdrop(i: &holo_glass_draw::batch::Instance) -> bool {
     i.params[3] == KIND_FROST || (i.params[3] == KIND_GLASS && i.extra[2] < 0.5)
 }
 
+/// Like `needs_backdrop`, but treats `GlassTier::Lite` overlay lenses as self-contained
+/// translucent specular droplets (no texture read, no redundant backdrop capture).
+fn needs_backdrop_for(i: &holo_glass_draw::batch::Instance, tier: GlassTier) -> bool {
+    if tier == GlassTier::Lite && is_overlay_lens(i) {
+        return false;
+    }
+    needs_backdrop(i)
+}
+
 fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
 }
@@ -1365,7 +1406,7 @@ fn rewrite_fake_glass(items: &[holo_glass_draw::batch::Instance]) -> Option<Vec<
             let mat = it.uv[1].clamp(0.0, 1.0);
             if overlay {
                 let vis = it.uv[2].clamp(0.0, 1.0);
-                let a = (0.24 * mat * vis).clamp(0.0, 0.34);
+                let a = (0.16 * mat * vis).clamp(0.0, 0.24);
                 it.color[3] = a;
                 it.uv[2] = 0.0;
                 it.params[2] = 0.0;

@@ -252,3 +252,55 @@ fn fake_glass_draws_translucent_specular_without_backdrop_capture() {
     let bot_mid = at_xy(80, 100);
     assert!(top_rim[1] > bot_mid[1] + 5, "expected specular top rim + sheen: top={top_rim:?} bot={bot_mid:?}");
 }
+
+#[test]
+fn tab_lens_overlay_preserves_icon_across_all_tiers_and_retained_capture() {
+    let Some(gl) = Gl::headless() else { return };
+    let cfg = holo_glass_platform::render::RendererConfig { image_atlas: (64, 64), image_atlas_max_h: 64, glyph_atlas: (64, 64) };
+    let mut r = holo_glass_platform::render::Renderer::new(&gl, cfg);
+    let scr = (200i32, 160i32);
+    let bar = Rect::new(10.0, 60.0, 180.0, 60.0);
+    let icon = Rect::new(82.0, 72.0, 36.0, 36.0);
+    let lens = Rect::new(58.0, 56.0, 84.0, 68.0);
+    for (tier, pre_capture, label) in [
+        (holo_glass_platform::GlassTier::Full, false, "Full (fresh)"),
+        (holo_glass_platform::GlassTier::Full, true, "Full (retained pre-capture)"),
+        (holo_glass_platform::GlassTier::Lite, false, "Lite (fresh)"),
+        (holo_glass_platform::GlassTier::Lite, true, "Lite (retained pre-capture)"),
+        (holo_glass_platform::GlassTier::Fake, false, "Fast (fake)"),
+    ] {
+        r.glass_tier = tier;
+        r.begin_frame();
+        if pre_capture {
+            let mut bg = Batch::new();
+            // Non-black card behind the bar so a stale pre-bar backdrop would visibly erase the blue icon.
+            bg.rect(Rect::new(0.0, 0.0, 200.0, 160.0), Rgba::hex(0x2A2A2D), 0.0);
+            r.capture_backdrop(&gl, &mut bg, scr, &[bar]);
+        }
+        let mut b = Batch::new();
+        if !pre_capture {
+            b.rect(Rect::new(0.0, 0.0, 200.0, 160.0), Rgba::hex(0x2A2A2D), 0.0);
+        }
+        b.glass_frosted(
+            bar,
+            30.0,
+            holo_glass_draw::glass::tint(true),
+            true,
+            1.0,
+            holo_glass_draw::glass::Live::default(),
+            0.0,
+        );
+        // Bright blue active tab icon drawn after the bar, underneath the lifted overlay lens.
+        b.rect(icon, Rgba::hex(0x0A84FF), 6.0);
+        // Lifted Liquid Glass overlay droplet (`params.z = 3.0`, `lift = 1.0`, `fade = 1.0`).
+        b.glass_tab_overlay(lens, 34.0, [0.22, 0.22, 0.25, 0.18], true, 1.0, 1.0, 1.0, 1.0);
+        r.draw(&gl, &b, scr);
+        let px = gl.capture((scr.0 as u32, scr.1 as u32));
+        let i = (90 * scr.0 as usize + 100) * 4;
+        let center = [px[i], px[i + 1], px[i + 2], px[i + 3]];
+        assert!(
+            center[2] > 140 && center[2] > center[0].saturating_add(60),
+            "{label}: tab icon must stay brightly visible under lifted overlay lens, got {center:?}"
+        );
+    }
+}

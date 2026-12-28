@@ -553,22 +553,25 @@ void main() {
     float d = sd_round_rect(v_p, half_size, rad);
     float inside = mark ? clamp(0.5 - d, 0.0, 1.0) : (1.0 - smoothstep(-0.75, 0.75, d));
     if (inside < 0.003) { o = vec4(0.0); return; }
-    vec2 scr_uv = vec2(v_scr.x * u_inv_screen.x, 1.0 - v_scr.y * u_inv_screen.y);
-    mediump vec3 g = texture(u_backdrop, scr_uv).rgb;
     if (overlay) {
         float m_amt = clamp(mat_, 0.0, 1.0);
-        g = sat(g, 1.10);
-        g = mix(g, v_color.rgb, v_color.a * m_amt);
+        float vis = smoothstep(0.0, 0.12, m_amt) * v_live.z;
         vec2 n = sd_round_rect_grad(v_p, half_size, rad);
         float lit = dot(n, normalize(vec2(G_LIGHT_X, G_LIGHT_Y)));
         float outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
         float spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0));
         float rim_mul = (dark ? 0.88 : 0.72) * m_amt;
-        g = clamp(g + vec3(spec * rim_mul), 0.0, 1.0);
-        float vis = smoothstep(0.0, 0.12, m_amt) * v_live.z;
-        o = vec4(g, 1.0) * (inside * vis * body);
+        float v_pos = clamp(0.5 - v_p.y / max(v_size.y, 1.0), 0.0, 1.0);
+        float sheen = (dark ? 0.068 : 0.032) * v_pos * v_pos * m_amt;
+        float fill_a = clamp(v_color.a * m_amt, 0.0, 0.24);
+        float add = clamp(spec * rim_mul + sheen, 0.0, 1.0);
+        vec3 rgb = clamp(v_color.rgb * fill_a + vec3(add), 0.0, 1.0);
+        float a_out = clamp(fill_a + add, 0.0, 1.0);
+        o = vec4(rgb, a_out) * (inside * vis * body);
         return;
     }
+    vec2 scr_uv = vec2(v_scr.x * u_inv_screen.x, 1.0 - v_scr.y * u_inv_screen.y);
+    mediump vec3 g = texture(u_backdrop, scr_uv).rgb;
     float h_dp = v_size.y / dens;
     float big = clamp(h_dp / G_BIG_H, 0.0, 1.0);
     float bigx = smoothstep(G_BIG_FROM, G_BIG_FULL, h_dp) * (lens ? 0.0 : 1.0);

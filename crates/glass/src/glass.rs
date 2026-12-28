@@ -299,26 +299,30 @@ pub fn draw_mark(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect, lift: f32
     batch.defer(from);
 }
 
-/// Swollen clear iOS Liquid Glass droplet drawn OVER the navbar's bar + icons + labels while
-/// `lift > MARK_LIFT_MIN`. Expands into a wide horizontal stadium pill (+26% wide, +15% tall so
-/// its top/bottom edges sit subtly proud of the bar track), casts an under-lens shadow onto the bar,
-/// and refracts + magnifies + disperses the icons, labels, and bar background beneath it.
-pub fn draw_tab_lens_overlay(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect, lift: f32, fade: f32) {
-    if lift <= MARK_LIFT_MIN || fade <= 0.002 {
-        return;
-    }
+/// Swollen horizontal stadium rect of the lifted iOS Liquid Glass tab/segmented droplet.
+fn tab_lens_rect(mark: Rect, lift: f32) -> Rect {
     let lift = lift.clamp(0.0, 1.0);
     let (grow_x, grow_y) = if mark.w >= mark.h {
         ((0.26 * lift).min((mark.h * 0.45 / mark.w.max(1.0)) * lift), 0.15 * lift)
     } else {
         (0.15 * lift, (0.26 * lift).min((mark.w * 0.45 / mark.h.max(1.0)) * lift))
     };
-    let r = Rect::new(
+    Rect::new(
         mark.x - mark.w * grow_x * 0.5,
         mark.y - mark.h * grow_y * 0.5,
         mark.w * (1.0 + grow_x),
         mark.h * (1.0 + grow_y),
-    );
+    )
+}
+
+/// Under-lens drop shadow for the lifted navbar/segmented droplet. Call this BEFORE drawing
+/// tab icons and labels so the shadow sits on the bar track beneath them, never dimming them.
+pub fn draw_tab_lens_shadow(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect, lift: f32, fade: f32) {
+    if lift <= MARK_LIFT_MIN || fade <= 0.002 {
+        return;
+    }
+    let lift = lift.clamp(0.0, 1.0);
+    let r = tab_lens_rect(mark, lift);
     let rad = r.w.min(r.h) * 0.5;
     let dark = is_dark(pal);
     let soft = 8.0 * d;
@@ -326,6 +330,21 @@ pub fn draw_tab_lens_overlay(batch: &mut Batch, pal: &Palette, d: f32, mark: Rec
     if sh_a > 0.002 {
         batch.glow(Rect::new(r.x, r.y + 2.5 * d, r.w, r.h), Rgba::hex(pal.shadow).with_alpha(sh_a), rad, soft);
     }
+}
+
+/// Swollen clear iOS Liquid Glass droplet drawn OVER the navbar's bar + icons + labels while
+/// `lift > MARK_LIFT_MIN`. Expands into a wide horizontal stadium pill (+26% wide, +15% tall so
+/// its top/bottom edges sit subtly proud of the bar track) and refracts + magnifies + disperses
+/// (in `Full`) or layers a specular translucent sheen (in `Lite`/`Fast`) over the icons & labels
+/// beneath it. Call `draw_tab_lens_shadow` before icons/labels so the shadow never dims them.
+pub fn draw_tab_lens_overlay(batch: &mut Batch, pal: &Palette, d: f32, mark: Rect, lift: f32, fade: f32) {
+    if lift <= MARK_LIFT_MIN || fade <= 0.002 {
+        return;
+    }
+    let lift = lift.clamp(0.0, 1.0);
+    let r = tab_lens_rect(mark, lift);
+    let rad = r.w.min(r.h) * 0.5;
+    let dark = is_dark(pal);
     let tint = if dark { [0.22, 0.22, 0.25, 0.18] } else { [1.0, 1.0, 1.0, 0.16] };
     batch.glass_tab_overlay(r, rad, tint, dark, d, LENS_BASE + 0.35 * lift, lift, fade);
 }

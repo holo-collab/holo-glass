@@ -748,20 +748,23 @@ fn fs(
     let bevel = clamp(G_BEVEL_FRAC * min(size.x, size.y) / dens, G_BEVEL_MIN, G_BEVEL_MAX) * thick * dens;
     let t = clamp(-d / bevel, 0.0, 1.0);
     let rim_u = select(1.0 - clamp(-d / (G_RIM_REACH * dens), 0.0, 1.0), 1.0 - t, lens);
-    var g = textureSampleLevel(backdrop, samp, scr_uv, 0.0).rgb;
     if (overlay) {
         let m_amt = clamp(mat, 0.0, 1.0);
-        g = sat(g, 1.10);
-        g = mix(g, color.rgb, color.a * m_amt);
+        let vis = smoothstep(0.0, 0.12, m_amt) * live.z;
         let n = sd_round_rect_grad(p, half_size, rad);
         let lit = dot(n, normalize(vec2<f32>(G_LIGHT_X, G_LIGHT_Y)));
         let outer_rim = pow(1.0 - clamp(-d / (3.2 * dens), 0.0, 1.0), 2.4);
         let spec = outer_rim * (0.08 + 0.34 * max(lit, 0.0) + 0.14 * max(-lit, 0.0));
         let rim_mul = select(0.72, 0.88, dark) * m_amt;
-        g = clamp(g + vec3<f32>(spec * rim_mul), vec3<f32>(0.0), vec3<f32>(1.0));
-        let vis = smoothstep(0.0, 0.12, m_amt) * live.z;
-        return vec4<f32>(g, 1.0) * (inside * vis * body);
+        let v_pos = clamp(0.5 - p.y / max(size.y, 1.0), 0.0, 1.0);
+        let sheen = select(0.032, 0.068, dark) * v_pos * v_pos * m_amt;
+        let fill_a = clamp(color.a * m_amt, 0.0, 0.24);
+        let add = clamp(spec * rim_mul + sheen, 0.0, 1.0);
+        let rgb = clamp(color.rgb * fill_a + vec3<f32>(add), vec3<f32>(0.0), vec3<f32>(1.0));
+        let a_out = clamp(fill_a + add, 0.0, 1.0);
+        return vec4<f32>(rgb, a_out) * (inside * vis * body);
     }
+    var g = textureSampleLevel(backdrop, samp, scr_uv, 0.0).rgb;
     let page_c = g;
     g = sat(g, G_SAT);
     let tint_k = mix(min(color.a * (1.0 + G_TINT_BIG * big), G_TINT_CAP), G_BIG_TINT, max(bigx, G_LIGHT_TINT_SHARE * fx));
